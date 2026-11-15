@@ -9,7 +9,7 @@ Plan, in order, each gated on beating the previous step on real decisions:
 | Step | What | Status |
 |---|---|---|
 | M0 | Eval harness and LLM-logprob baseline | in progress (`eval/`) |
-| M1 | Option readout on a pretrained small model, no training | – |
+| M1 | Order-free readout: pretrained encoder scores each option, trained with log loss + Brier | in progress (`readout.py`) |
 | M2 | Calibrated LoRA fine-tune (log loss + Brier + RPS) | – |
 | M3 | Rust serving behind a typed API | – |
 
@@ -50,3 +50,17 @@ permutation drift (max change when options are shuffled) and polarity asymmetry
 (paired negated Noul questions should sum to 1).
 
 Add `--progress` to any run for progress and ETA on stderr (`--progress-every SECONDS`, default 10).
+
+## M1 readout
+
+```sh
+# Same 448-item test set; train grows to 300 per type, 10% of it held out for the temperature fit
+.venv/bin/jev-build-remind-me ~/remind-me-export.jsonl ../data/remind-me-m1 --per-type 100 \
+  --max-train-per-type 300 --val-frac 0.1
+.venv/bin/jev-train-readout ../data/remind-me-m1/train.jsonl ../runs/readout-m1 \
+  --val ../data/remind-me-m1/val.jsonl --epochs 2 --threads 16 --progress
+.venv/bin/jev-eval ../data/remind-me-m1/test.jsonl --predictor readout --model ../runs/readout-m1 --perm-probes 50
+```
+
+Each (state, question + option) pair is scored on its own, so shuffling options cannot
+change the result and any number of options works.

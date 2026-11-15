@@ -1,0 +1,203 @@
+"""M1 readout: a pretrained encoder scores each (state, question + option) pair; a softmax
+across the item's options gives the distribution.
+
+Each option is scored independently of the others and of its position, so the output is
+exactly permutation-equivariant and works for any arity. Trained with log loss plus
+Brier (both strictly proper); a temperature is fitted on validation items after training.
+Needs the `llm` extra (torch, transformers).
+"""
+
+from __future__ import annotations
+
+import json
+import random
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+
+from jev_eval.calibrate import apply_temperature, fit_temperature
+from jev_eval.metrics import Vec
+from jev_eval.progress import Progress
+from jev_eval.schema import Item
+
+HEAD_FILE = "readout_head.pt"
+CONFIG_FILE = "readout.json"
+
+Tokenize = Callable[[list[str], list[str]], dict[str, torch.Tensor]]
+"""(states, option_texts) -> encoder inputs for that many pairs."""
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """Training settings. `brier_weight` scales the Brier term added to log loss."""
+
+    model: str = "answerdotai/ModernBERT-base"
+    max_len: int = 256
+    epochs: int = 2
+    batch_items: int = 8
+    lr_encoder: float = 2e-5
+    lr_head: float = 1e-3
+    brier_weight: float = 1.0
+    seed: int = 0
+    threads: int = 8
+
+
+def option_text(item: Item, option: str) -> str:
+    """Second segment of each pair: the question and one option."""
+    return f"{item.question} Answer: {option}"
+
+
+class Readout(nn.Module):
+    """Encoder + mean pooling + linear scorer. One scalar per (state, option) pair."""
+
+    def __init__(self, encoder: nn.Module, hidden: int) -> None:
+        super().__init__()
+        self.encoder = encoder
+        self.head = nn.Linear(hidden, 1)
+
+    def forward(self, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+        hidden = self.encoder(**inputs).last_hidden_state
+        mask = inputs["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+        pooled = (hidden * mask).sum(1) / mask.sum(1).clamp(min=1.0)
+        return self.head(pooled).squeeze(-1)
+
+
+def item_logits(model: Readout, tokenize: Tokenize, items: Sequence[Item]) -> list[torch.Tensor]:
+    """Scores for every option of every item, in one encoder batch, split back per item."""
+    states = [i.state for i in items for _ in i.options]
+    texts = [option_text(i, o) for i in items for o in i.options]
+    scores = model(tokenize(states, texts))
+    return list(torch.split(scores, [len(i.options) for i in items]))
+
+
+def proper_loss(logits: Sequence[torch.Tensor], items: Sequence[Item], brier_weight: float) -> torch.Tensor:
+    """Mean over items of cross-entropy against the (possibly soft) target plus weighted Brier."""
+    losses = []
+    for z, item in zip(logits, items, strict=True):
+        y = torch.tensor(item.target, dtype=z.dtype)
+        logp = torch.log_softmax(z, dim=-1)
+        losses.append(-(y * logp).sum() + brier_weight * ((logp.exp() - y) ** 2).sum())
+    return torch.stack(losses).mean()
+
+
+def train(
+    model: Readout,
+    tokenize: Tokenize,
+    items: Sequence[Item],
+    cfg: TrainConfig,
+    progress: Progress | None = None,
+) -> list[float]:
+    """Fine-tune encoder and head; returns the mean loss per epoch."""
+    torch.manual_seed(cfg.seed)
+    rng = random.Random(cfg.seed)
+    opt = torch.optim.AdamW(
+        [
+            {"params": model.encoder.parameters(), "lr": cfg.lr_encoder},
+            {"params": model.head.parameters(), "lr": cfg.lr_head},
+        ]
+    )
+    order = list(items)
+    steps = (len(order) + cfg.batch_items - 1) // cfg.batch_items
+    history: list[float] = []
+    model.train()
+    for epoch in range(cfg.epochs):
+        rng.shuffle(order)
+        total = 0.0
+        for step in range(steps):
+            batch = order[step * cfg.batch_items : (step + 1) * cfg.batch_items]
+            loss = proper_loss(item_logits(model, tokenize, batch), batch, cfg.brier_weight)
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            total += float(loss.detach()) * len(batch)
+            if progress is not None:
+                progress(f"train e{epoch + 1}", step + 1, steps)
+        history.append(total / len(order))
+    model.eval()
+    return history
+
+
+@torch.no_grad()
+def predict_raw(model: Readout, tokenize: Tokenize, item: Item) -> Vec:
+    """Untempered option distribution for one item."""
+    model.eval()
+    (z,) = item_logits(model, tokenize, [item])
+    return torch.softmax(z.double(), dim=-1).numpy()
+
+
+class ReadoutPredictor:
+    """Predictor for a trained readout, with its fitted temperature applied."""
+
+    def __init__(self, model: Readout, tokenize: Tokenize, temperature: float, name: str) -> None:
+        self._model = model
+        self._tokenize = tokenize
+        self.temperature = temperature
+        self.name = f"readout:{name}+T={temperature:.2f}"
+
+    def predict(self, item: Item) -> Vec:
+        return apply_temperature(predict_raw(self._model, self._tokenize, item), self.temperature)
+
+
+def fit_readout_temperature(model: Readout, tokenize: Tokenize, val: Sequence[Item]) -> float:
+    """Temperature that minimises validation NLL; 1.0 when there is no validation set."""
+    if not val:
+        return 1.0
+    preds = [predict_raw(model, tokenize, i) for i in val]
+    return fit_temperature(preds, [np.asarray(i.target, dtype=np.float64) for i in val])
+
+
+# ---- Hugging Face wiring: the only part that knows about transformers ----
+
+
+def hf_tokenizer(model_name: str, max_len: int) -> Tokenize:
+    """Pair tokenizer that truncates the state first, keeping the option text whole."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model_name)
+
+    def tokenize(states: list[str], texts: list[str]) -> dict[str, torch.Tensor]:
+        enc = tok(states, texts, truncation="only_first", max_length=max_len, padding=True, return_tensors="pt")
+        return {k: v for k, v in enc.items() if k in ("input_ids", "attention_mask", "token_type_ids")}
+
+    return tokenize
+
+
+def hf_readout(model_name: str) -> Readout:
+    """Fresh readout on a pretrained encoder."""
+    from transformers import AutoModel
+
+    encoder = AutoModel.from_pretrained(model_name)
+    return Readout(encoder, int(encoder.config.hidden_size))
+
+
+def save(model: Readout, out: Path, cfg: TrainConfig, temperature: float, history: list[float]) -> None:
+    """Encoder and tokenizer via save_pretrained, head weights, and a JSON config."""
+    from transformers import AutoTokenizer
+
+    out.mkdir(parents=True, exist_ok=True)
+    model.encoder.save_pretrained(out / "encoder")
+    AutoTokenizer.from_pretrained(cfg.model).save_pretrained(out / "encoder")
+    torch.save(model.head.state_dict(), out / HEAD_FILE)
+    meta: dict[str, Any] = {"train": asdict(cfg), "temperature": temperature, "loss_history": history}
+    (out / CONFIG_FILE).write_text(json.dumps(meta, indent=1), encoding="utf-8")
+
+
+def load_predictor(path: Path, threads: int = 8) -> ReadoutPredictor:
+    """Rebuild a saved readout as a predictor."""
+    from transformers import AutoModel
+
+    torch.set_num_threads(threads)
+    meta = json.loads((path / CONFIG_FILE).read_text(encoding="utf-8"))
+    cfg = TrainConfig(**meta["train"])
+    encoder = AutoModel.from_pretrained(path / "encoder")
+    model = Readout(encoder, int(encoder.config.hidden_size))
+    model.head.load_state_dict(torch.load(path / HEAD_FILE, weights_only=True))
+    model.eval()
+    tokenize = hf_tokenizer(str(path / "encoder"), cfg.max_len)
+    return ReadoutPredictor(model, tokenize, float(meta["temperature"]), path.name)

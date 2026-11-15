@@ -36,9 +36,20 @@ def test_truncates_long_content() -> None:
 
 def test_split_caps_and_is_disjoint() -> None:
     items = [i for n in range(30) if (i := to_item(rec(n, "fact" if n < 20 else "decision"), 100))]
-    train, test = stratified_split(items, per_type=10, test_frac=0.5, seed=0)
-    assert len(train) == 10 and len(test) == 10
-    assert not {i.id for i in train} & {i.id for i in test}
+    split = stratified_split(items, per_type=10, test_frac=0.5, seed=0)
+    assert len(split.train) == 10 and len(split.test) == 10 and split.val == []
+    assert not {i.id for i in split.train} & {i.id for i in split.test}
+
+
+def test_growing_train_keeps_test_fixed_and_carves_val() -> None:
+    items = [i for n in range(60) if (i := to_item(rec(n, "fact" if n < 40 else "decision"), 100))]
+    base = stratified_split(list(items), per_type=10, test_frac=0.5, seed=3)
+    grown = stratified_split(list(items), per_type=10, test_frac=0.5, seed=3, max_train_per_type=100, val_frac=0.2)
+    assert [i.id for i in grown.test] == [i.id for i in base.test]
+    assert len(grown.train) + len(grown.val) == 60 - 10
+    assert len(grown.val) == round(35 * 0.2) + round(15 * 0.2)
+    ids = [i.id for part in (grown.train, grown.val, grown.test) for i in part]
+    assert len(ids) == len(set(ids))
 
 
 def test_cli_builds_files(tmp_path: Path, capsys) -> None:
