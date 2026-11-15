@@ -17,7 +17,7 @@ Plan, in order, each gated on beating the previous step on real decisions:
 
 ```sh
 cd eval
-python -m venv .venv && .venv/bin/pip install -e '.[dev,llm]'
+python -m venv .venv && .venv/bin/pip install -e '.[dev,llm,classic]'
 .venv/bin/pytest -q
 
 # Build an eval set from a remind-me export (stays local; data/ is git-ignored)
@@ -26,6 +26,15 @@ python -m venv .venv && .venv/bin/pip install -e '.[dev,llm]'
 .venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor uniform
 .venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor prior --train ../data/remind-me/train.jsonl
 .venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor llm --perm-probes 50 --json-out ../runs/qwen05.json
+
+# Trained reference: TF-IDF + logistic regression on the train split
+.venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor tfidf --train ../data/remind-me/train.jsonl
+
+# Any OpenAI-compatible server (llama.cpp / llama-swap) that returns top_logprobs,
+# with a temperature fitted on held-out items (never on a trained model's own train file)
+.venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor server \
+  --base-url http://localhost:8080/v1 --model qwen3.6-35b-a3b \
+  --calibrate ../data/remind-me/train.jsonl --perm-probes 50
 ```
 
 Items are JSONL, one question per line:
