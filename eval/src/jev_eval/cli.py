@@ -9,6 +9,7 @@ from pathlib import Path
 
 from jev_eval.io import load_items
 from jev_eval.predictors import Predictor, Prior, Uniform
+from jev_eval.progress import Progress, stderr_progress
 from jev_eval.runner import evaluate
 
 PREDICTORS = ("uniform", "prior", "tfidf", "llm", "server")
@@ -39,7 +40,7 @@ def _base(args: argparse.Namespace) -> Predictor:
     return LetterLogprob(LlmConfig(model=args.model, rotations=args.rotations))
 
 
-def _predictor(args: argparse.Namespace) -> Predictor:
+def _predictor(args: argparse.Namespace, progress: Progress | None) -> Predictor:
     base = _base(args)
     if args.calibrate is None:
         return base
@@ -47,7 +48,7 @@ def _predictor(args: argparse.Namespace) -> Predictor:
         raise SystemExit("calibrating a trained predictor on its own training file overfits; pass a separate file")
     from jev_eval.calibrate import Calibrated
 
-    return Calibrated(base, load_items(args.calibrate))
+    return Calibrated(base, load_items(args.calibrate), progress)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -62,9 +63,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rotations", type=int, default=2)
     ap.add_argument("--perm-probes", type=int, default=0)
     ap.add_argument("--json-out", type=Path)
+    ap.add_argument("--progress", action="store_true", help="print progress and ETA to stderr")
+    ap.add_argument("--progress-every", type=float, default=10.0, help="seconds between progress lines")
     args = ap.parse_args(argv)
 
-    report = evaluate(load_items(args.items), _predictor(args), perm_probes=args.perm_probes)
+    progress = stderr_progress(args.progress_every) if args.progress else None
+    predictor = _predictor(args, progress)
+    report = evaluate(load_items(args.items), predictor, perm_probes=args.perm_probes, progress=progress)
     print(report.to_markdown())
     if args.json_out is not None:
         args.json_out.write_text(json.dumps(report.__dict__, indent=1), encoding="utf-8")

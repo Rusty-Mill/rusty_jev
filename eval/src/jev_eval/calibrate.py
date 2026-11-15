@@ -12,6 +12,7 @@ import numpy as np
 
 from jev_eval.metrics import EPS, Vec, nll
 from jev_eval.predictors import Predictor
+from jev_eval.progress import Progress, track
 from jev_eval.schema import Item
 
 
@@ -46,10 +47,10 @@ def fit_temperature(preds: Sequence[Vec], targets: Sequence[Vec], lo: float = 0.
 class Calibrated:
     """Wraps a predictor with a temperature fitted on held-out items."""
 
-    def __init__(self, base: Predictor, held_out: Sequence[Item]) -> None:
+    def __init__(self, base: Predictor, held_out: Sequence[Item], progress: Progress | None = None) -> None:
         if not held_out:
             raise ValueError("calibration needs held-out items")
-        preds = [base.predict(i) for i in held_out]
+        preds = [base.predict(i) for i in track(held_out, len(held_out), "calibrate", progress)]
         targets = [np.asarray(i.target, dtype=np.float64) for i in held_out]
         self.temperature = fit_temperature(preds, targets)
         self._base = base

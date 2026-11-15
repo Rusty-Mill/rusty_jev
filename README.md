@@ -34,7 +34,7 @@ python -m venv .venv && .venv/bin/pip install -e '.[dev,llm,classic]'
 # with a temperature fitted on held-out items (never on a trained model's own train file)
 .venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor server \
   --base-url http://localhost:8080/v1 --model qwen3.6-35b-a3b \
-  --calibrate ../data/remind-me/train.jsonl --perm-probes 50
+  --calibrate ../data/remind-me/train.jsonl --perm-probes 50 --progress
 ```
 
 Items are JSONL, one question per line:
@@ -48,3 +48,5 @@ Items are JSONL, one question per line:
 Metrics: accuracy, NLL, Brier, adaptive ECE, AURC / E-AURC, RPS (Score),
 permutation drift (max change when options are shuffled) and polarity asymmetry
 (paired negated Noul questions should sum to 1).
+
+Add `--progress` to any run for progress and ETA on stderr (`--progress-every SECONDS`, default 10).
