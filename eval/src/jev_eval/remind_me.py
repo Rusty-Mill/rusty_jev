@@ -13,6 +13,7 @@ import random
 import sys
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from jev_eval.io import save_items
@@ -70,28 +71,52 @@ def read_records(path: Path) -> Iterator[dict[str, object]]:
                 raise ValueError(f"{path}:{n}: {e}") from e
 
 
+@dataclass(frozen=True)
+class Split:
+    """Disjoint train / validation / test item lists."""
+
+    train: list[Item]
+    val: list[Item]
+    test: list[Item]
+
+
 def stratified_split(
-    items: Iterable[Item], per_type: int, test_frac: float, seed: int
-) -> tuple[list[Item], list[Item]]:
-    """At most `per_type` items per label, then a per-label train/test split."""
+    items: Iterable[Item],
+    per_type: int,
+    test_frac: float,
+    seed: int,
+    max_train_per_type: int | None = None,
+    val_frac: float = 0.0,
+) -> Split:
+    """Per label: shuffle, take `round(min(n, per_type) * test_frac)` for test, rest for train.
+
+    The test set depends only on (items, per_type, test_frac, seed), so it stays fixed
+    when `max_train_per_type` grows the train split beyond `per_type`. By default train
+    is capped at `per_type` minus the test share. `val_frac` of each label's train part
+    becomes validation.
+    """
     by_label: dict[int, list[Item]] = defaultdict(list)
     for item in items:
         by_label[item.label].append(item)
     rng = random.Random(seed)
     train: list[Item] = []
+    val: list[Item] = []
     test: list[Item] = []
     for label in sorted(by_label):
         group = by_label[label]
         rng.shuffle(group)
-        group = group[:per_type]
-        cut = round(len(group) * test_frac)
+        cut = round(min(len(group), per_type) * test_frac)
+        cap = per_type if max_train_per_type is None else cut + max_train_per_type
+        rest = group[cut:cap]
+        n_val = round(len(rest) * val_frac)
         test += group[:cut]
-        train += group[cut:]
-    return train, test
+        val += rest[:n_val]
+        train += rest[n_val:]
+    return Split(train=train, val=val, test=test)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Build train.jsonl and test.jsonl from an export; print label counts."""
+    """Build train/val/test JSONL from an export; print label counts."""
     ap = argparse.ArgumentParser(prog="jev-build-remind-me")
     ap.add_argument("export", type=Path)
     ap.add_argument("out_dir", type=Path)
@@ -99,19 +124,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--test-frac", type=float, default=0.5)
     ap.add_argument("--max-chars", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-train-per-type", type=int, help="grow train past --per-type; test is unchanged")
+    ap.add_argument("--val-frac", type=float, default=0.0, help="share of each label's train part kept for validation")
     args = ap.parse_args(argv)
 
     items = (i for r in read_records(args.export) if (i := to_item(r, args.max_chars)) is not None)
-    train, test = stratified_split(items, args.per_type, args.test_frac, args.seed)
+    split = stratified_split(
+        items, args.per_type, args.test_frac, args.seed, args.max_train_per_type, args.val_frac
+    )
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    save_items(args.out_dir / "train.jsonl", train)
-    save_items(args.out_dir / "test.jsonl", test)
     keys = list(TYPES)
-    for name, split in (("train", train), ("test", test)):
-        counts = defaultdict(int)
-        for item in split:
+    for name, part in (("train", split.train), ("val", split.val), ("test", split.test)):
+        if name == "val" and not part:
+            continue
+        save_items(args.out_dir / f"{name}.jsonl", part)
+        counts: dict[str, int] = defaultdict(int)
+        for item in part:
             counts[keys[item.label]] += 1
-        print(f"{name}: {len(split)} {dict(sorted(counts.items()))}")
+        print(f"{name}: {len(part)} {dict(sorted(counts.items()))}")
     return 0
 
 

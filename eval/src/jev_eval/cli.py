@@ -12,7 +12,7 @@ from jev_eval.predictors import Predictor, Prior, Uniform
 from jev_eval.progress import Progress, stderr_progress
 from jev_eval.runner import evaluate
 
-PREDICTORS = ("uniform", "prior", "tfidf", "llm", "server")
+PREDICTORS = ("uniform", "prior", "tfidf", "llm", "server", "readout")
 TRAINED = ("prior", "tfidf")
 
 
@@ -31,6 +31,10 @@ def _base(args: argparse.Namespace) -> Predictor:
         from jev_eval.classic import TfidfLogreg
 
         return TfidfLogreg(load_items(_need_train(args)))
+    if args.predictor == "readout":
+        from jev_eval.readout import load_predictor
+
+        return load_predictor(Path(args.model))
     if args.predictor == "server":
         from jev_eval.server import ServerConfig, ServerLetterLogprob
 
@@ -58,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--predictor", choices=PREDICTORS, default="uniform")
     ap.add_argument("--train", type=Path, help="training items for prior / tfidf")
     ap.add_argument("--calibrate", type=Path, help="held-out items to fit a temperature on")
-    ap.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct", help="HF id (llm) or server model name")
+    ap.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct", help="HF id (llm), server model name, or trained readout dir (readout)")
     ap.add_argument("--base-url", default="http://localhost:8080/v1", help="OpenAI-compatible server (server)")
     ap.add_argument("--rotations", type=int, default=2)
     ap.add_argument("--perm-probes", type=int, default=0)

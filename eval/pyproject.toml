@@ -13,6 +13,7 @@ dev = ["pytest>=8"]
 [project.scripts]
 jev-eval = "jev_eval.cli:main"
 jev-build-remind-me = "jev_eval.remind_me:main"
+jev-train-readout = "jev_eval.train_cli:main"
 
 [build-system]
 requires = ["setuptools>=69"]
