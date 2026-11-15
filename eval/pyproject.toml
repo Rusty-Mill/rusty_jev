@@ -1,0 +1,24 @@
+[project]
+name = "jev-eval"
+version = "0.1.0"
+description = "Calibration eval harness for typed System-1 decision models (Noul, Choice, Score)."
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+llm = ["torch>=2.3", "transformers>=4.44"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+jev-eval = "jev_eval.cli:main"
+jev-build-remind-me = "jev_eval.remind_me:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

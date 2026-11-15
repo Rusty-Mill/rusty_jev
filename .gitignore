@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+# Eval data is built locally from private exports and never committed.
+data/
+runs/
+*.jsonl
+!eval/examples/*.jsonl
