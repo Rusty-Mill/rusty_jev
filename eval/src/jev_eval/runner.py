@@ -11,6 +11,7 @@ import numpy as np
 from jev_eval import metrics as m
 from jev_eval.metrics import Vec
 from jev_eval.predictors import Predictor
+from jev_eval.progress import Progress, track
 from jev_eval.schema import Item, Kind
 
 
@@ -61,11 +62,14 @@ def _core(preds: Sequence[Vec], targets: Sequence[Vec], ordinal: bool) -> dict[s
     return out
 
 
-def _perm_drift(items: Sequence[Item], preds: dict[str, Vec], predictor: Predictor, probes: int, seed: int) -> float:
+def _perm_drift(
+    items: Sequence[Item], preds: dict[str, Vec], predictor: Predictor, probes: int, seed: int, progress: Progress | None
+) -> float:
     """Max change in any option's probability when the options are shuffled."""
     rng = random.Random(seed)
     worst = 0.0
-    for item in rng.sample(list(items), min(probes, len(items))):
+    sample = rng.sample(list(items), min(probes, len(items)))
+    for item in track(sample, len(sample), "perm", progress):
         order = list(range(len(item.options)))
         rng.shuffle(order)
         shuffled = predictor.predict(item.permuted(tuple(order)))
@@ -84,14 +88,20 @@ def _polarity(items: Sequence[Item], preds: dict[str, Vec]) -> float | None:
     return m.polarity_asymmetry(pairs) if pairs else None
 
 
-def evaluate(items: Sequence[Item], predictor: Predictor, perm_probes: int = 0, seed: int = 0) -> Report:
+def evaluate(
+    items: Sequence[Item],
+    predictor: Predictor,
+    perm_probes: int = 0,
+    seed: int = 0,
+    progress: Progress | None = None,
+) -> Report:
     """Predict every item once, then optionally re-run `perm_probes` items with shuffled options."""
     if not items:
         raise ValueError("no items to evaluate")
     ids = [i.id for i in items]
     if len(set(ids)) != len(ids):
         raise ValueError("item ids must be unique")
-    preds = {item.id: predictor.predict(item) for item in items}
+    preds = {item.id: predictor.predict(item) for item in track(items, len(items), "predict", progress)}
     targets = {item.id: np.asarray(item.target, dtype=np.float64) for item in items}
 
     def core(subset: Sequence[Item], ordinal: bool) -> dict[str, float]:
@@ -107,7 +117,7 @@ def evaluate(items: Sequence[Item], predictor: Predictor, perm_probes: int = 0, 
         n=len(items),
         overall=core(items, ordinal=False),
         by_kind=by_kind,
-        perm_drift=_perm_drift(items, preds, predictor, perm_probes, seed) if perm_probes else None,
+        perm_drift=_perm_drift(items, preds, predictor, perm_probes, seed, progress) if perm_probes else None,
         polarity_asymmetry=_polarity(items, preds),
         predictions={k: v.tolist() for k, v in preds.items()},
     )
