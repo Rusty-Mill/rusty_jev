@@ -1,1 +1,41 @@
 # rusty_jev
+
+A small, calibrated System-1 decision model: typed questions (Noul, Choice, Score) in,
+one probability per option out, from a single forward pass. Inspired by TypeSafe's Jev;
+its architecture is not public, so this is our own design.
+
+Plan, in order, each gated on beating the previous step on real decisions:
+
+| Step | What | Status |
+|---|---|---|
+| M0 | Eval harness and LLM-logprob baseline | in progress (`eval/`) |
+| M1 | Option readout on a pretrained small model, no training | – |
+| M2 | Calibrated LoRA fine-tune (log loss + Brier + RPS) | – |
+| M3 | Rust serving behind a typed API | – |
+
+## eval/
+
+```sh
+cd eval
+python -m venv .venv && .venv/bin/pip install -e '.[dev,llm]'
+.venv/bin/pytest -q
+
+# Build an eval set from a remind-me export (stays local; data/ is git-ignored)
+.venv/bin/jev-build-remind-me ~/remind-me-export.jsonl ../data/remind-me --per-type 100
+
+.venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor uniform
+.venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor prior --train ../data/remind-me/train.jsonl
+.venv/bin/jev-eval ../data/remind-me/test.jsonl --predictor llm --perm-probes 50 --json-out ../runs/qwen05.json
+```
+
+Items are JSONL, one question per line:
+
+```json
+{"id": "n1", "kind": "noul", "state": "Diff: ...", "question": "Is this safe to merge?",
+ "options": ["yes", "no"], "label": 1, "pair_id": "p1"}
+```
+
+`label` is shorthand for a one-hot `target`; give `target` directly for soft labels.
+Metrics: accuracy, NLL, Brier, adaptive ECE, AURC / E-AURC, RPS (Score),
+permutation drift (max change when options are shuffled) and polarity asymmetry
+(paired negated Noul questions should sum to 1).
