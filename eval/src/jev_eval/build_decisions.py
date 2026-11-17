@@ -49,17 +49,22 @@ def build_all(
     if sample is not None and sample < len(found):
         found = sorted(random.Random(seed).sample(found, sample), key=lambda c: c.record_id)
     tally: Counter[str] = Counter()
-    built: list[d.Built] = []
+    extracted: list[d.Built] = []
     for c in track(found, len(found), "extract", progress):
         result = _one(c, complete, cache, max_leak, max_length_ratio)
         if isinstance(result, str):
             tally[f"{c.source.value}: dropped, {result}"] += 1
+        else:
+            extracted.append(result)
+    # Judging runs as its own pass: a server that swaps models (llama-swap) would otherwise
+    # reload extractor and judge on every item.
+    built: list[d.Built] = []
+    for b in track(extracted, len(extracted), "judge", progress if judge is not None else None):
+        if judge is not None and _judged_obvious(b, judge, max_judge):
+            tally[f"{b.candidate.source.value}: dropped, judge answers it cold"] += 1
             continue
-        if judge is not None and _judged_obvious(result, judge, max_judge):
-            tally[f"{c.source.value}: dropped, judge answers it cold"] += 1
-            continue
-        tally[f"{c.source.value}: kept"] += 1
-        built.append(result)
+        tally[f"{b.candidate.source.value}: kept"] += 1
+        built.append(b)
     return built, tally
 
 

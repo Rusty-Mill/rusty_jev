@@ -171,3 +171,19 @@ def test_judge_drops_choice_items_answerable_cold_but_never_preferences(tmp_path
     assert tally["decision: dropped, judge answers it cold"] == 1
     kept, _ = build_all(records, fake, Cache(tmp_path / "c.jsonl", "v"), 0.34, judge=Oracle(0.5), max_judge=0.8)
     assert len(kept) == 2
+
+
+def test_all_extraction_happens_before_any_judging(tmp_path) -> None:
+    log: list[str] = []
+
+    class Logging(Oracle):
+        def predict(self, item):
+            log.append("judge")
+            return super().predict(item)
+
+    def fake(prompt: str) -> str:
+        log.append("extract")
+        return DECISION
+
+    build_all([rec(n) for n in range(3)], fake, Cache(tmp_path / "c.jsonl", "v"), 0.34, judge=Logging(0.5))
+    assert log == ["extract"] * 3 + ["judge"] * 3
