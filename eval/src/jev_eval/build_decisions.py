@@ -42,32 +42,42 @@ def build_all(
     """Every buildable record's items, plus a tally of what was kept and why the rest was not.
 
     `sample` keeps a seeded random subset of the candidates (for dry runs). `judge`, when given,
-    answers each Choice item cold (situation, question and options only); an item it gets right
-    with probability above `max_judge` is dropped, since the text alone gives the answer away.
+    answers each decision and preference item cold (situation, question and options only); a
+    record whose item it gets right with probability above `max_judge` is dropped, since the
+    text alone gives the answer away.
     """
     found = [c for r in records for c in d.candidates(r, outcome_fields)]
     if sample is not None and sample < len(found):
         found = sorted(random.Random(seed).sample(found, sample), key=lambda c: c.record_id)
     tally: Counter[str] = Counter()
-    built: list[d.Built] = []
+    extracted: list[d.Built] = []
     for c in track(found, len(found), "extract", progress):
         result = _one(c, complete, cache, max_leak, max_length_ratio)
         if isinstance(result, str):
             tally[f"{c.source.value}: dropped, {result}"] += 1
+        else:
+            extracted.append(result)
+    # Judging runs as its own pass: a server that swaps models (llama-swap) would otherwise
+    # reload extractor and judge on every item.
+    built: list[d.Built] = []
+    for b in track(extracted, len(extracted), "judge", progress if judge is not None else None):
+        if judge is not None and _judged_obvious(b, judge, max_judge):
+            tally[f"{b.candidate.source.value}: dropped, judge answers it cold"] += 1
             continue
-        if judge is not None and _judged_obvious(result, judge, max_judge):
-            tally[f"{c.source.value}: dropped, judge answers it cold"] += 1
-            continue
-        tally[f"{c.source.value}: kept"] += 1
-        built.append(result)
+        tally[f"{b.candidate.source.value}: kept"] += 1
+        built.append(b)
     return built, tally
 
 
 def _judged_obvious(built: d.Built, judge: Predictor, max_judge: float) -> bool:
-    """True when the judge puts more than `max_judge` on the answer of any Choice item."""
-    return any(
-        float(judge.predict(item)[item.label]) > max_judge for item in built.items if item.kind is Kind.CHOICE
-    )
+    """True when the judge, seeing only the item, puts more than `max_judge` on the answer.
+
+    Covers decision Choice items and both questions of a preference pair. Outcome items are
+    exempt: answering them cold is the forecast they exist to measure.
+    """
+    if built.candidate.source is d.Source.OUTCOME:
+        return False
+    return any(float(judge.predict(item)[item.label]) > max_judge for item in built.items)
 
 
 def _one(
@@ -115,8 +125,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, help="only the first N records")
     ap.add_argument("--sample", type=int, help="a seeded random N of the eligible candidates (a dry run)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--judge-model", help="answer each Choice cold with this server model; drop items it finds obvious")
-    ap.add_argument("--max-judge", type=float, default=0.8, help="drop when the judge gives the answer more than this")
+    ap.add_argument("--judge-model", help="answer each Choice and preference question cold with this server model; drop records it finds obvious (outcome items are exempt)")
+    ap.add_argument("--max-judge", type=float, default=0.9, help="drop when the judge gives the answer more than this")
     ap.add_argument("--progress", action="store_true")
     ap.add_argument("--progress-every", type=float, default=10.0)
     args = ap.parse_args(argv)
