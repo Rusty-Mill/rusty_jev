@@ -33,9 +33,11 @@ Return one JSON object:
 {{"situation": "...", "question": "...", "chosen": "...", "alternatives": ["...", "..."]}}
 
 Rules:
-- situation: 1-4 sentences on the context, goal and constraints BEFORE the decision.
-  Do not name, describe or hint at the chosen option. Do not include facts, tools or project
-  names that only fit the chosen option, or that rule out the others. Leave out the reason it won.
+- situation: 1-3 sentences stating only the problem or goal, as someone would have put it
+  before any solution was proposed. Leave out every requirement, constraint, request, mechanism
+  or reason that appears in the memory's rationale: those decided it, so stating them gives the
+  answer away. Do not name, describe or hint at any option. No project names, tools or facts that
+  fit one option better than the others.
 - question: what had to be decided, as a neutral question.
 - chosen: the option actually taken, as a short neutral phrase.
 - alternatives: 2-3 other options a competent engineer in this situation would seriously weigh.

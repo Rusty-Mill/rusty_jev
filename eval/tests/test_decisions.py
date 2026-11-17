@@ -113,7 +113,7 @@ def test_build_all_caches_and_tallies(tmp_path) -> None:
 
 def test_prompts_carry_the_memory_and_refuse_outcomes() -> None:
     c = d.candidates(rec(7), [])[0]
-    assert "memory 7" in prompt_for(c) and "Do not name" in prompt_for(c)
+    assert "memory 7" in prompt_for(c) and "Leave out every requirement" in prompt_for(c)
     with pytest.raises(ValueError):
         prompt_for(d.Candidate("r", d.Source.OUTCOME, "p", "", "t", True))
 
@@ -136,4 +136,38 @@ def test_sample_takes_a_seeded_subset(tmp_path) -> None:
 
 def test_decision_prompt_forbids_strawmen_and_length_cues() -> None:
     p = prompt_for(d.candidates(rec(1), [])[0])
-    assert "do nothing" in p and "length" in p and "only fit the chosen option" in p
+    assert "do nothing" in p and "length" in p and "fit one option better" in p
+
+
+def test_preference_pair_needs_two_different_questions() -> None:
+    with pytest.raises(ValueError, match="identical"):
+        d.parse_extraction(d.Source.PREFERENCE, json.dumps({"situation": "s", "question": "Q?", "negated": "q?"}))
+
+
+class Oracle:
+    """A judge that knows every answer, with the given confidence."""
+
+    name = "oracle"
+
+    def __init__(self, p: float) -> None:
+        self.p = p
+
+    def predict(self, item):
+        import numpy as np
+
+        k = len(item.options)
+        v = np.full(k, (1 - self.p) / (k - 1))
+        v[item.label] = self.p
+        return v
+
+
+def test_judge_drops_choice_items_answerable_cold_but_never_preferences(tmp_path) -> None:
+    def fake(prompt: str) -> str:
+        return PREFERENCE if "preference" in prompt.split("\n")[0] else DECISION
+
+    records = [rec(1), rec(2, "preference")]
+    built, tally = build_all(records, fake, Cache(tmp_path / "c.jsonl", "v"), 0.34, judge=Oracle(0.95), max_judge=0.8)
+    assert [b.candidate.source for b in built] == [d.Source.PREFERENCE]
+    assert tally["decision: dropped, judge answers it cold"] == 1
+    kept, _ = build_all(records, fake, Cache(tmp_path / "c.jsonl", "v"), 0.34, judge=Oracle(0.5), max_judge=0.8)
+    assert len(kept) == 2

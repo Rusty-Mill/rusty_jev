@@ -164,7 +164,10 @@ def parse_extraction(source: Source, raw: str) -> Extraction:
     situation = _text(data, "situation")
     question = _text(data, "question")
     if source is Source.PREFERENCE:
-        return Extraction(situation=situation, question=question, negated=_text(data, "negated"))
+        negated = _text(data, "negated")
+        if negated.casefold() == question.casefold():
+            raise ValueError("negated question is identical to the question")
+        return Extraction(situation=situation, question=question, negated=negated)
     chosen = _text(data, "chosen")
     alternatives = data.get("alternatives")
     if not isinstance(alternatives, list) or not all(isinstance(a, str) for a in alternatives):

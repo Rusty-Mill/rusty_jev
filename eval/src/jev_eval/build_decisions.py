@@ -17,10 +17,13 @@ from pathlib import Path
 from jev_eval import decisions as d
 from jev_eval.extract import Cache, ChatConfig, Complete, chat_json
 from jev_eval.io import save_items
+from jev_eval.predictors import Predictor
 from jev_eval.progress import Progress, stderr_progress, track
+from jev_eval.schema import Kind
+from jev_eval.server import ServerConfig, ServerLetterLogprob
 from jev_eval.remind_me import read_records
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 
 def build_all(
@@ -33,10 +36,14 @@ def build_all(
     max_length_ratio: float = float("inf"),
     sample: int | None = None,
     seed: int = 0,
+    judge: Predictor | None = None,
+    max_judge: float = 1.0,
 ) -> tuple[list[d.Built], Counter[str]]:
     """Every buildable record's items, plus a tally of what was kept and why the rest was not.
 
-    `sample` keeps a seeded random subset of the candidates (for dry runs).
+    `sample` keeps a seeded random subset of the candidates (for dry runs). `judge`, when given,
+    answers each Choice item cold (situation, question and options only); an item it gets right
+    with probability above `max_judge` is dropped, since the text alone gives the answer away.
     """
     found = [c for r in records for c in d.candidates(r, outcome_fields)]
     if sample is not None and sample < len(found):
@@ -48,9 +55,19 @@ def build_all(
         if isinstance(result, str):
             tally[f"{c.source.value}: dropped, {result}"] += 1
             continue
+        if judge is not None and _judged_obvious(result, judge, max_judge):
+            tally[f"{c.source.value}: dropped, judge answers it cold"] += 1
+            continue
         tally[f"{c.source.value}: kept"] += 1
         built.append(result)
     return built, tally
+
+
+def _judged_obvious(built: d.Built, judge: Predictor, max_judge: float) -> bool:
+    """True when the judge puts more than `max_judge` on the answer of any Choice item."""
+    return any(
+        float(judge.predict(item)[item.label]) > max_judge for item in built.items if item.kind is Kind.CHOICE
+    )
 
 
 def _one(
@@ -77,6 +94,13 @@ def _reason(message: str) -> str:
     return message.split(":")[0]
 
 
+def _server_judge(base_url: str, model: str | None) -> Predictor | None:
+    """A cold letter-logprob judge on the same server (2 option rotations), or None."""
+    if model is None:
+        return None
+    return ServerLetterLogprob(ServerConfig(base_url=base_url, model=model, rotations=2))
+
+
 def main(argv: list[str] | None = None) -> int:
     """Build the M2 eval set; print counts per split and source."""
     ap = argparse.ArgumentParser(prog="jev-build-decisions")
@@ -91,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, help="only the first N records")
     ap.add_argument("--sample", type=int, help="a seeded random N of the eligible candidates (a dry run)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--judge-model", help="answer each Choice cold with this server model; drop items it finds obvious")
+    ap.add_argument("--max-judge", type=float, default=0.8, help="drop when the judge gives the answer more than this")
     ap.add_argument("--progress", action="store_true")
     ap.add_argument("--progress-every", type=float, default=10.0)
     args = ap.parse_args(argv)
@@ -102,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     built, tally = build_all(
         records, complete, cache, args.max_leak, progress=progress,
         max_length_ratio=args.max_length_ratio, sample=args.sample, seed=args.seed,
+        judge=_server_judge(args.base_url, args.judge_model), max_judge=args.max_judge,
     )
     split = d.time_split(built, args.test_frac, args.val_frac)
 

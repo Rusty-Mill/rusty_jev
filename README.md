@@ -80,12 +80,14 @@ leaves the machine. Extraction replies are cached (`extract-cache-v1.jsonl`), so
 
 ```sh
 .venv/bin/jev-build-decisions ~/remind-me-export.jsonl ../data/decisions \
-  --base-url http://localhost:8080/v1 --model qwen3.6-35b-a3b --progress
+  --base-url http://localhost:8080/v1 --model qwen3.6-35b-a3b --judge-model qwen3-vl-30b-a3b --progress
 .venv/bin/jev-review ../data/decisions/test.jsonl ../data/decisions/review.html   # hand-check, then download reviewed.jsonl
 ```
 
 - Decision memory → Choice: the situation before the call, the path taken plus 1–4 real
-  alternatives (shuffled per item). Items whose situation echoes the answer are dropped (`--max-leak`).
+  alternatives (shuffled per item). Items with a surface cue are dropped: the situation echoes the
+  answer (`--max-leak`), the answer is much longer (`--max-length-ratio`), or a different model
+  answers it cold with confidence over `--max-judge` (`--judge-model`; keep it distinct from the baselines).
 - Preference memory → a Noul polarity pair (`pair_id`): a question answered yes and its negation.
 - Decision with an `outcome` → Noul "did this decision hold up?" (`done` = yes, `superseded` = no).
 - Split per project by time: each project's newest records are test, so test asks about later choices.
