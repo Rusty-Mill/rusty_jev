@@ -27,6 +27,7 @@ from jev_eval.schema import Item
 
 HEAD_FILE = "readout_head.pt"
 CONFIG_FILE = "readout.json"
+CHECKPOINT_FILE = "checkpoint.pt"
 
 Tokenize = Callable[[list[str], list[str]], dict[str, torch.Tensor]]
 """(states, option_texts) -> encoder inputs for that many pairs."""
@@ -85,14 +86,24 @@ def proper_loss(logits: Sequence[torch.Tensor], items: Sequence[Item], brier_wei
     return torch.stack(losses).mean()
 
 
+EpochHook = Callable[[dict[str, Any]], None]
+"""Receives the full training state after each completed epoch (e.g. to checkpoint it)."""
+
+
 def train(
     model: Readout,
     tokenize: Tokenize,
     items: Sequence[Item],
     cfg: TrainConfig,
     progress: Progress | None = None,
+    on_epoch: EpochHook | None = None,
+    resume: dict[str, Any] | None = None,
 ) -> list[float]:
-    """Fine-tune encoder and head; returns the mean loss per epoch."""
+    """Fine-tune encoder and head; returns the mean loss per epoch.
+
+    `on_epoch` gets a state dict after every epoch; passing that dict back as `resume`
+    continues from there with identical shuffles, so a crash costs at most one epoch.
+    """
     torch.manual_seed(cfg.seed)
     rng = random.Random(cfg.seed)
     opt = torch.optim.AdamW(
@@ -101,15 +112,24 @@ def train(
             {"params": model.head.parameters(), "lr": cfg.lr_head},
         ]
     )
-    order = list(items)
+    order = list(range(len(items)))
     steps = (len(order) + cfg.batch_items - 1) // cfg.batch_items
     history: list[float] = []
+    if resume is not None:
+        if resume["train"] != asdict(cfg):
+            raise ValueError("checkpoint was written with different training settings")
+        model.load_state_dict(resume["model"])
+        opt.load_state_dict(resume["optimizer"])
+        rng.setstate(resume["shuffle_rng"])
+        torch.set_rng_state(resume["torch_rng"])
+        order = list(resume["order"])
+        history = list(resume["history"])
     model.train()
-    for epoch in range(cfg.epochs):
+    for epoch in range(len(history), cfg.epochs):
         rng.shuffle(order)
         total = 0.0
         for step in range(steps):
-            batch = order[step * cfg.batch_items : (step + 1) * cfg.batch_items]
+            batch = [items[i] for i in order[step * cfg.batch_items : (step + 1) * cfg.batch_items]]
             loss = proper_loss(item_logits(model, tokenize, batch), batch, cfg.brier_weight)
             opt.zero_grad()
             loss.backward()
@@ -119,8 +139,36 @@ def train(
             if progress is not None:
                 progress(f"train e{epoch + 1}", step + 1, steps)
         history.append(total / len(order))
+        if on_epoch is not None:
+            on_epoch(
+                {
+                    "train": asdict(cfg),
+                    "model": model.state_dict(),
+                    "optimizer": opt.state_dict(),
+                    "shuffle_rng": rng.getstate(),
+                    "torch_rng": torch.get_rng_state(),
+                    "order": list(order),
+                    "history": list(history),
+                }
+            )
     model.eval()
     return history
+
+
+def save_checkpoint(state: dict[str, Any], out: Path) -> None:
+    """Write a training state atomically (temp file then rename), so a crash mid-write is harmless."""
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = out / (CHECKPOINT_FILE + ".tmp")
+    torch.save(state, tmp)
+    tmp.replace(out / CHECKPOINT_FILE)
+
+
+def load_checkpoint(out: Path) -> dict[str, Any] | None:
+    """The last saved training state in `out`, or None when there is none."""
+    path = out / CHECKPOINT_FILE
+    if not path.exists():
+        return None
+    return torch.load(path, weights_only=False)
 
 
 @torch.no_grad()
