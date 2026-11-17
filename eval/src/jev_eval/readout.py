@@ -9,6 +9,7 @@ Needs the `llm` extra (torch, transformers).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from collections.abc import Callable, Sequence
@@ -171,6 +172,12 @@ def load_checkpoint(out: Path) -> dict[str, Any] | None:
     return torch.load(path, weights_only=False)
 
 
+def fingerprint(items: Sequence[Item]) -> str:
+    """Stable hash of what scoring depends on: ids, states, options and targets, in order."""
+    rows = [[i.id, i.state, i.question, list(i.options), list(i.target)] for i in items]
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 class BestEpoch:
     """Epoch hook: checkpoint, score on val, and keep the model from the best epoch so far.
 
@@ -190,7 +197,20 @@ class BestEpoch:
     ) -> None:
         self._model, self._tokenize, self._val, self._out, self._cfg = model, tokenize, val, out, cfg
         self._log = log
-        self.val_nll: list[float] = list((resume or {}).get("val_nll", []))
+        self._fingerprint = fingerprint(val)
+        self.val_nll: list[float] = [] if resume is None else self._resumed_scores(resume)
+
+    def _resumed_scores(self, resume: dict[str, Any]) -> list[float]:
+        """Val scores from a checkpoint, refusing any that were not taken on this exact val set."""
+        scores = list(resume.get("val_nll", []))
+        if not self._val:
+            return scores
+        if len(scores) != len(resume["history"]):
+            raise ValueError("checkpoint lacks per-epoch val scores; rerun with --fresh")
+        stored = resume.get("val_fingerprint")
+        if stored is not None and stored != self._fingerprint:
+            raise ValueError("checkpoint was scored on a different val set; rerun with --fresh or the original --val")
+        return scores
 
     def __call__(self, state: dict[str, Any]) -> None:
         if self._val:
@@ -201,7 +221,7 @@ class BestEpoch:
             if score <= min(self.val_nll):
                 extra = {"best_epoch": len(self.val_nll), "val_nll_history": list(self.val_nll)}
                 save(self._model, self._out, self._cfg, temperature, state["history"], extra)
-        save_checkpoint({**state, "val_nll": list(self.val_nll)}, self._out)
+        save_checkpoint({**state, "val_nll": list(self.val_nll), "val_fingerprint": self._fingerprint}, self._out)
 
     def summary(self) -> str:
         """One line on which epoch was kept and why."""
