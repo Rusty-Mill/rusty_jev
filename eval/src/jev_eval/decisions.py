@@ -1,0 +1,297 @@
+"""M2 eval set: real decision questions built from remind-me memories.
+
+Three sources, each a Jev question type:
+- decision memories -> Choice: the situation before the call, the path taken plus the
+  alternatives that were on the table; target = the path taken.
+- preference memories -> a Noul polarity pair: one situation, a question the preference
+  answers "yes" and its negation answering "no", linked by `pair_id`.
+- decisions with a recorded outcome -> Noul: "did this decision hold up?".
+
+This module is pure: an LLM (see `extract.py`) turns decision and preference memories
+into `Extraction`s; everything here validates, guards against leakage and splits.
+"""
+
+from __future__ import annotations
+
+import enum
+import hashlib
+import json
+import random
+import re
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+from jev_eval.schema import Item, Kind
+
+YES_NO = ("yes", "no")
+OUTCOME_QUESTION = "Did this decision hold up?"
+MIN_ALTERNATIVES = 1
+MAX_OPTIONS = 5
+STOPWORDS = frozenset(
+    "a an and are as at be but by for from has have in is it its of on or that the this to "
+    "use using was we were will with not no yes do does should would could".split()
+)
+
+
+class Source(str, enum.Enum):
+    """Which kind of memory an item came from."""
+
+    DECISION = "decision"
+    PREFERENCE = "preference"
+    OUTCOME = "outcome"
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """An eligible memory, with the metadata the split needs."""
+
+    record_id: str
+    source: Source
+    project: str
+    created_at: str
+    text: str
+    outcome: bool | None = None
+
+
+@dataclass(frozen=True)
+class Extraction:
+    """What the extractor returned for one memory, after validation.
+
+    Decision: `question`, `options` (taken path first) and `situation`.
+    Preference: `question` (answered yes), `negated` (answered no) and `situation`.
+    """
+
+    situation: str
+    question: str
+    options: tuple[str, ...] = ()
+    negated: str = ""
+
+
+@dataclass(frozen=True)
+class Built:
+    """Items from one candidate; they always land in the same split."""
+
+    candidate: Candidate
+    items: tuple[Item, ...]
+
+
+def eligible(rec: Mapping[str, object]) -> bool:
+    """Active, non-sensitive, non-dialog memory with content: the same bar as M0/M1."""
+    content = rec.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return False
+    if rec.get("sensitive") or rec.get("deleted_at") or rec.get("superseded_by"):
+        return False
+    if rec.get("record_type", "memory") != "memory" or rec.get("status", "active") != "active":
+        return False
+    return rec.get("category") != "dialog"
+
+
+def outcome_of(rec: Mapping[str, object], fields: Iterable[str]) -> bool | None:
+    """True/False when the record says the decision held up or not; None when unknown.
+
+    In the current export only top-level `outcome` carries this: "done" (carried out, never
+    superseded) counts as held, "superseded" as not. `fields` are tried in order; a value may be a bool, a string such as "held"/"reverted",
+    or a dict whose `held`/`outcome` key carries one of those.
+    """
+    for field in fields:
+        value = rec.get(field)
+        if isinstance(value, Mapping):
+            value = value.get("held", value.get("outcome"))
+        verdict = _verdict(value)
+        if verdict is not None:
+            return verdict
+    return None
+
+
+_HELD = frozenset({"done", "held", "held_up", "success", "succeeded", "good", "kept", "validated", "confirmed", "true", "yes"})
+_FAILED = frozenset({"superseded", "reverted", "failed", "abandoned", "bad", "wrong", "overturned", "invalidated", "false", "no"})
+
+
+def _verdict(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        return None
+    word = value.strip().lower().replace(" ", "_")
+    if word in _HELD:
+        return True
+    if word in _FAILED:
+        return False
+    return None
+
+
+def project_of(rec: Mapping[str, object]) -> str:
+    """Top-level `project`, else `metadata.project`, else "none" (one shared bucket)."""
+    meta = rec.get("metadata")
+    nested = meta.get("project") if isinstance(meta, Mapping) else None
+    return str(rec.get("project") or nested or "none")
+
+
+def candidates(rec: Mapping[str, object], outcome_fields: Iterable[str]) -> list[Candidate]:
+    """Zero, one or two candidates per record: a decision can also yield an outcome item."""
+    if not eligible(rec):
+        return []
+    mtype = rec.get("memory_type")
+    base = {
+        "record_id": str(rec["id"]),
+        "project": project_of(rec),
+        "created_at": str(rec.get("created_at") or ""),
+        "text": str(rec["content"]).strip(),
+    }
+    if mtype == "preference":
+        return [Candidate(source=Source.PREFERENCE, **base)]
+    if mtype != "decision":
+        return []
+    found = [Candidate(source=Source.DECISION, **base)]
+    held = outcome_of(rec, outcome_fields)
+    if held is not None:
+        found.append(Candidate(source=Source.OUTCOME, outcome=held, **base))
+    return found
+
+
+def parse_extraction(source: Source, raw: str) -> Extraction:
+    """Validate the extractor's JSON for one memory; ValueError says what is wrong."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"not JSON: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    if data.get("skip"):
+        raise ValueError(f"extractor skipped: {data.get('reason', 'no reason')}")
+    situation = _text(data, "situation")
+    question = _text(data, "question")
+    if source is Source.PREFERENCE:
+        negated = _text(data, "negated")
+        if negated.casefold() == question.casefold():
+            raise ValueError("negated question is identical to the question")
+        return Extraction(situation=situation, question=question, negated=negated)
+    chosen = _text(data, "chosen")
+    alternatives = data.get("alternatives")
+    if not isinstance(alternatives, list) or not all(isinstance(a, str) for a in alternatives):
+        raise ValueError("alternatives must be a list of strings")
+    options = _dedupe([chosen, *(a.strip() for a in alternatives if a.strip())])
+    if len(options) < 1 + MIN_ALTERNATIVES:
+        raise ValueError("needs at least one distinct alternative")
+    return Extraction(situation=situation, question=question, options=tuple(options[:MAX_OPTIONS]))
+
+
+def _text(data: Mapping[str, object], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"missing {key}")
+    return value.strip()
+
+
+def _dedupe(options: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    kept: list[str] = []
+    for option in options:
+        key = option.casefold()
+        if key not in seen:
+            seen.add(key)
+            kept.append(option)
+    return kept
+
+
+def words(text: str) -> set[str]:
+    """Content words, lowercased, for overlap checks."""
+    tokens = (w.strip(".-") for w in re.findall(r"[a-z0-9_+#.-]+", text.lower()))
+    return {w for w in tokens if w not in STOPWORDS and len(w) > 2}
+
+
+def leak(situation: str, options: tuple[str, ...], answer: int) -> float:
+    """How much more the situation echoes the answer than the best alternative, in [-1, 1].
+
+    Each option's score is the share of its distinctive words (those in no other option)
+    found in the situation. A clear positive margin means the situation gives the answer away.
+    """
+    vocab = [words(o) for o in options]
+    seen = words(situation)
+
+    def share(i: int) -> float:
+        own = vocab[i] - set().union(*(v for j, v in enumerate(vocab) if j != i))
+        return len(own & seen) / len(own) if own else 0.0
+
+    best_other = max(share(i) for i in range(len(options)) if i != answer)
+    return share(answer) - best_other
+
+
+def length_ratio(options: tuple[str, ...], answer: int) -> float:
+    """Answer length in words over the longest alternative's: a cue when well above 1."""
+    longest_other = max(len(o.split()) for i, o in enumerate(options) if i != answer)
+    return len(options[answer].split()) / max(longest_other, 1)
+
+
+def build(
+    candidate: Candidate,
+    extraction: Extraction | None,
+    max_leak: float,
+    max_length_ratio: float = float("inf"),
+) -> Built | None:
+    """Items for one candidate, or None when a surface cue gives the answer away.
+
+    Cues: the situation echoes the answer (`leak`), or the answer is much longer than every
+    alternative (`length_ratio`). Outcome items need no extraction.
+    """
+    cid = f"{candidate.source.value}:{candidate.record_id}"
+    if candidate.source is Source.OUTCOME:
+        target = (1.0, 0.0) if candidate.outcome else (0.0, 1.0)
+        item = Item(cid, Kind.NOUL, candidate.text, OUTCOME_QUESTION, YES_NO, target)
+        return Built(candidate, (item,))
+    if extraction is None:
+        raise ValueError(f"{cid}: {candidate.source.value} needs an extraction")
+    if candidate.source is Source.PREFERENCE:
+        yes = Item(f"{cid}:pos", Kind.NOUL, extraction.situation, extraction.question, YES_NO, (1.0, 0.0), cid)
+        no = Item(f"{cid}:neg", Kind.NOUL, extraction.situation, extraction.negated, YES_NO, (0.0, 1.0), cid)
+        return Built(candidate, (yes, no))
+    if leak(extraction.situation, extraction.options, 0) > max_leak:
+        return None
+    if length_ratio(extraction.options, 0) > max_length_ratio:
+        return None
+    k = len(extraction.options)
+    target = tuple(1.0 if i == 0 else 0.0 for i in range(k))
+    item = Item(cid, Kind.CHOICE, extraction.situation, extraction.question, extraction.options, target)
+    return Built(candidate, (item.permuted(shuffle_order(cid, k)),))
+
+
+def shuffle_order(key: str, k: int) -> tuple[int, ...]:
+    """A fixed pseudo-random option order per item, so the answer is not always first."""
+    seed = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:8], "big")
+    order = list(range(k))
+    random.Random(seed).shuffle(order)
+    return tuple(order)
+
+
+@dataclass(frozen=True)
+class Split:
+    """Disjoint train / validation / test item lists."""
+
+    train: list[Item]
+    val: list[Item]
+    test: list[Item]
+
+
+def time_split(built: Iterable[Built], test_frac: float, val_frac: float) -> Split:
+    """Per project, oldest records train and the newest test, so test asks about later choices.
+
+    All items of one record stay together (a decision's Choice and outcome items, a
+    preference pair), so nothing about a test record is seen in training. Within each
+    project the newest `test_frac` of records go to test and the next `val_frac` to val.
+    """
+    by_project: dict[str, dict[str, list[Item]]] = defaultdict(lambda: defaultdict(list))
+    stamp: dict[str, str] = {}
+    for b in built:
+        by_project[b.candidate.project][b.candidate.record_id].extend(b.items)
+        stamp[b.candidate.record_id] = b.candidate.created_at
+    split = Split([], [], [])
+    for project in sorted(by_project):
+        records = sorted(by_project[project], key=lambda r: (stamp[r], r), reverse=True)
+        n_test = round(len(records) * test_frac)
+        n_val = round(len(records) * val_frac)
+        for n, rid in enumerate(records):
+            part = split.test if n < n_test else split.val if n < n_test + n_val else split.train
+            part.extend(by_project[project][rid])
+    return split

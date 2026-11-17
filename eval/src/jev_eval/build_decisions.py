@@ -1,0 +1,145 @@
+"""Command line: jev-build-decisions EXPORT.jsonl OUT_DIR — the M2 decision eval set.
+
+Reads a remind-me export, asks a local LLM to turn decision and preference memories into
+questions (cached, so reruns are cheap), drops leaky items, splits by project and time and
+writes train/val/test JSONL plus aggregate stats. Nothing leaves the machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+from collections import Counter
+from pathlib import Path
+
+from jev_eval import decisions as d
+from jev_eval.extract import Cache, ChatConfig, Complete, chat_json
+from jev_eval.io import save_items
+from jev_eval.predictors import Predictor
+from jev_eval.progress import Progress, stderr_progress, track
+from jev_eval.schema import Kind
+from jev_eval.server import ServerConfig, ServerLetterLogprob
+from jev_eval.remind_me import read_records
+
+PROMPT_VERSION = "v3"
+
+
+def build_all(
+    records: list[dict[str, object]],
+    complete: Complete,
+    cache: Cache,
+    max_leak: float,
+    outcome_fields: tuple[str, ...] = ("outcome",),
+    progress: Progress | None = None,
+    max_length_ratio: float = float("inf"),
+    sample: int | None = None,
+    seed: int = 0,
+    judge: Predictor | None = None,
+    max_judge: float = 1.0,
+) -> tuple[list[d.Built], Counter[str]]:
+    """Every buildable record's items, plus a tally of what was kept and why the rest was not.
+
+    `sample` keeps a seeded random subset of the candidates (for dry runs). `judge`, when given,
+    answers each Choice item cold (situation, question and options only); an item it gets right
+    with probability above `max_judge` is dropped, since the text alone gives the answer away.
+    """
+    found = [c for r in records for c in d.candidates(r, outcome_fields)]
+    if sample is not None and sample < len(found):
+        found = sorted(random.Random(seed).sample(found, sample), key=lambda c: c.record_id)
+    tally: Counter[str] = Counter()
+    built: list[d.Built] = []
+    for c in track(found, len(found), "extract", progress):
+        result = _one(c, complete, cache, max_leak, max_length_ratio)
+        if isinstance(result, str):
+            tally[f"{c.source.value}: dropped, {result}"] += 1
+            continue
+        if judge is not None and _judged_obvious(result, judge, max_judge):
+            tally[f"{c.source.value}: dropped, judge answers it cold"] += 1
+            continue
+        tally[f"{c.source.value}: kept"] += 1
+        built.append(result)
+    return built, tally
+
+
+def _judged_obvious(built: d.Built, judge: Predictor, max_judge: float) -> bool:
+    """True when the judge puts more than `max_judge` on the answer of any Choice item."""
+    return any(
+        float(judge.predict(item)[item.label]) > max_judge for item in built.items if item.kind is Kind.CHOICE
+    )
+
+
+def _one(
+    c: d.Candidate, complete: Complete, cache: Cache, max_leak: float, max_length_ratio: float
+) -> d.Built | str:
+    """A built record, or a short reason it was dropped."""
+    extraction = None
+    if c.source is not d.Source.OUTCOME:
+        try:
+            extraction = d.parse_extraction(c.source, cache.get_or_call(c, complete))
+        except ValueError as e:
+            return _reason(str(e))
+    try:
+        built = d.build(c, extraction, max_leak, max_length_ratio)
+    except ValueError as e:
+        return _reason(str(e))
+    return built if built is not None else "surface cue gives the answer away"
+
+
+def _reason(message: str) -> str:
+    """Bucket an error message so the tally stays aggregate (no memory text)."""
+    if message.startswith("extractor skipped"):
+        return "extractor skipped"
+    return message.split(":")[0]
+
+
+def _server_judge(base_url: str, model: str | None) -> Predictor | None:
+    """A cold letter-logprob judge on the same server (2 option rotations), or None."""
+    if model is None:
+        return None
+    return ServerLetterLogprob(ServerConfig(base_url=base_url, model=model, rotations=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Build the M2 eval set; print counts per split and source."""
+    ap = argparse.ArgumentParser(prog="jev-build-decisions")
+    ap.add_argument("export", type=Path)
+    ap.add_argument("out_dir", type=Path)
+    ap.add_argument("--base-url", default=ChatConfig.base_url)
+    ap.add_argument("--model", default=ChatConfig.model)
+    ap.add_argument("--test-frac", type=float, default=0.15, help="newest share of each project's records")
+    ap.add_argument("--val-frac", type=float, default=0.1)
+    ap.add_argument("--max-leak", type=float, default=0.34, help="drop Choice items above this leak margin")
+    ap.add_argument("--max-length-ratio", type=float, default=1.5, help="drop a Choice whose answer is this much longer than every alternative")
+    ap.add_argument("--limit", type=int, help="only the first N records")
+    ap.add_argument("--sample", type=int, help="a seeded random N of the eligible candidates (a dry run)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--judge-model", help="answer each Choice cold with this server model; drop items it finds obvious")
+    ap.add_argument("--max-judge", type=float, default=0.8, help="drop when the judge gives the answer more than this")
+    ap.add_argument("--progress", action="store_true")
+    ap.add_argument("--progress-every", type=float, default=10.0)
+    args = ap.parse_args(argv)
+
+    records = list(read_records(args.export))[: args.limit]
+    cache = Cache(args.out_dir / f"extract-cache-{PROMPT_VERSION}.jsonl", PROMPT_VERSION)
+    complete = chat_json(ChatConfig(base_url=args.base_url, model=args.model))
+    progress = stderr_progress(args.progress_every) if args.progress else None
+    built, tally = build_all(
+        records, complete, cache, args.max_leak, progress=progress,
+        max_length_ratio=args.max_length_ratio, sample=args.sample, seed=args.seed,
+        judge=_server_judge(args.base_url, args.judge_model), max_judge=args.max_judge,
+    )
+    split = d.time_split(built, args.test_frac, args.val_frac)
+
+    stats: dict[str, object] = {"records": len(records), "tally": dict(sorted(tally.items()))}
+    for name, part in (("train", split.train), ("val", split.val), ("test", split.test)):
+        save_items(args.out_dir / f"{name}.jsonl", part)
+        stats[name] = dict(sorted(Counter(i.id.split(":")[0] for i in part).items()))
+    (args.out_dir / "stats.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    print(json.dumps(stats, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

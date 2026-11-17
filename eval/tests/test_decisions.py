@@ -1,0 +1,173 @@
+import json
+
+import pytest
+
+from jev_eval import decisions as d
+from jev_eval.build_decisions import build_all
+from jev_eval.extract import Cache, prompt_for
+from jev_eval.schema import Kind
+
+
+def rec(n: int, mtype: str = "decision", project: str = "p", day: int = 1, **extra: object) -> dict:
+    return {"id": f"r{n}", "memory_type": mtype, "content": f"memory {n}", "project": project,
+            "created_at": f"2026-11-{day:02d}T00:00:00Z", **extra}
+
+
+DECISION = json.dumps({"situation": "Need a queue for background jobs on one small box.",
+                       "question": "Which job queue?", "chosen": "SQLite table polled by workers",
+                       "alternatives": ["Redis with RQ", "RabbitMQ"]})
+PREFERENCE = json.dumps({"situation": "A new helper needs an HTTP client.",
+                         "question": "Should it use the standard library?", "negated": "Should it add requests?"})
+
+
+def test_eligibility_matches_m0_bar() -> None:
+    assert d.eligible(rec(1))
+    for bad in ({"sensitive": True}, {"category": "dialog"}, {"status": "archived"}, {"content": "  "},
+                {"superseded_by": "x"}, {"record_type": "capture"}):
+        assert not d.eligible({**rec(1), **bad})
+
+
+def test_candidates_by_type_and_outcome() -> None:
+    assert [c.source for c in d.candidates(rec(1), ["outcome"])] == [d.Source.DECISION]
+    both = d.candidates(rec(1, outcome="superseded"), ["outcome"])
+    assert [c.source for c in both] == [d.Source.DECISION, d.Source.OUTCOME] and both[1].outcome is False
+    assert d.candidates(rec(1, outcome="done"), ["outcome"])[1].outcome is True
+    assert [c.source for c in d.candidates(rec(2, "preference"), ["outcome"])] == [d.Source.PREFERENCE]
+    assert d.candidates(rec(3, "fact"), ["outcome"]) == []
+
+
+def test_project_falls_back_to_metadata_then_none() -> None:
+    assert d.project_of({"metadata": {"project": "m"}}) == "m"
+    assert d.project_of({}) == "none"
+
+
+def test_parse_extraction_validates() -> None:
+    e = d.parse_extraction(d.Source.DECISION, DECISION)
+    assert e.options[0] == "SQLite table polled by workers" and len(e.options) == 3
+    with pytest.raises(ValueError, match="alternative"):
+        d.parse_extraction(d.Source.DECISION, json.dumps({**json.loads(DECISION), "alternatives": ["sqlite TABLE polled by workers"]}))
+    with pytest.raises(ValueError, match="skipped"):
+        d.parse_extraction(d.Source.DECISION, '{"skip": true, "reason": "no choice"}')
+    with pytest.raises(ValueError, match="not JSON"):
+        d.parse_extraction(d.Source.DECISION, "nope")
+    with pytest.raises(ValueError, match="missing negated"):
+        d.parse_extraction(d.Source.PREFERENCE, json.dumps({"situation": "s", "question": "q"}))
+
+
+def test_leak_flags_situations_that_name_the_answer() -> None:
+    options = ("SQLite table polled by workers", "Redis with RQ", "RabbitMQ")
+    assert d.leak("Need a queue for background jobs.", options, 0) <= 0
+    assert d.leak("We went with a SQLite table polled by workers.", options, 0) == pytest.approx(1.0)
+
+
+def test_build_choice_shuffles_and_keeps_answer() -> None:
+    c = d.candidates(rec(1), [])[0]
+    built = d.build(c, d.parse_extraction(d.Source.DECISION, DECISION), max_leak=0.34)
+    (item,) = built.items
+    assert item.kind is Kind.CHOICE and item.options[item.label] == "SQLite table polled by workers"
+    assert d.shuffle_order("decision:r1", 3) == d.shuffle_order("decision:r1", 3)
+
+
+def test_build_drops_leaky_choice() -> None:
+    leaky = json.dumps({**json.loads(DECISION), "situation": "Chose a SQLite table polled by workers."})
+    c = d.candidates(rec(1), [])[0]
+    assert d.build(c, d.parse_extraction(d.Source.DECISION, leaky), max_leak=0.34) is None
+
+
+def test_build_preference_pair_and_outcome() -> None:
+    pref = d.candidates(rec(2, "preference"), [])[0]
+    yes, no = d.build(pref, d.parse_extraction(d.Source.PREFERENCE, PREFERENCE), 0.34).items
+    assert yes.pair_id == no.pair_id and (yes.label, no.label) == (0, 1)
+    out = d.candidates(rec(3, outcome="done"), ["outcome"])[1]
+    (item,) = d.build(out, None, 0.34).items
+    assert item.kind is Kind.NOUL and item.label == 0 and item.question == d.OUTCOME_QUESTION
+
+
+def test_time_split_puts_newest_per_project_in_test_and_keeps_records_whole() -> None:
+    built = []
+    for n in range(10):
+        c = d.Candidate(f"r{n}", d.Source.OUTCOME, "p", f"2026-11-{n + 1:02d}", "t", outcome=True)
+        built.append(d.build(c, None, 0.34))
+        built.append(d.Built(c, ()))  # a second candidate from the same record, no items
+    split = d.time_split(built, test_frac=0.2, val_frac=0.1)
+    assert [i.id for i in split.test] == ["outcome:r9", "outcome:r8"]
+    assert [i.id for i in split.val] == ["outcome:r7"]
+    assert len(split.train) == 7
+
+
+def test_build_all_caches_and_tallies(tmp_path) -> None:
+    calls: list[str] = []
+
+    def fake(prompt: str) -> str:
+        calls.append(prompt)
+        return PREFERENCE if "preference" in prompt.split("\n")[0] else DECISION
+
+    records = [rec(1, outcome="done"), rec(2, "preference"), rec(3, "fact"), rec(4, sensitive=True)]
+    cache = Cache(tmp_path / "cache.jsonl", "v1")
+    built, tally = build_all(records, fake, cache, 0.34)
+    assert len(calls) == 2 and len(built) == 3
+    assert tally == {"decision: kept": 1, "outcome: kept": 1, "preference: kept": 1}
+    build_all(records, fake, Cache(tmp_path / "cache.jsonl", "v1"), 0.34)
+    assert len(calls) == 2  # second run is served from the cache
+
+
+def test_prompts_carry_the_memory_and_refuse_outcomes() -> None:
+    c = d.candidates(rec(7), [])[0]
+    assert "memory 7" in prompt_for(c) and "Leave out every requirement" in prompt_for(c)
+    with pytest.raises(ValueError):
+        prompt_for(d.Candidate("r", d.Source.OUTCOME, "p", "", "t", True))
+
+
+def test_length_cue_drops_an_answer_much_longer_than_every_alternative() -> None:
+    long = json.dumps({**json.loads(DECISION), "chosen": "A SQLite table polled by small workers with retries and backoff"})
+    c = d.candidates(rec(1), [])[0]
+    ex = d.parse_extraction(d.Source.DECISION, long)
+    assert d.length_ratio(ex.options, 0) > 1.5
+    assert d.build(c, ex, max_leak=0.34, max_length_ratio=1.5) is None
+    assert d.build(c, ex, max_leak=0.34) is not None
+
+
+def test_sample_takes_a_seeded_subset(tmp_path) -> None:
+    records = [rec(n) for n in range(20)]
+    built, _ = build_all(records, lambda p: DECISION, Cache(tmp_path / "c.jsonl", "v"), 0.34, sample=5, seed=1)
+    again, _ = build_all(records, lambda p: DECISION, Cache(tmp_path / "c2.jsonl", "v"), 0.34, sample=5, seed=1)
+    assert len(built) == 5 and [b.candidate.record_id for b in built] == [b.candidate.record_id for b in again]
+
+
+def test_decision_prompt_forbids_strawmen_and_length_cues() -> None:
+    p = prompt_for(d.candidates(rec(1), [])[0])
+    assert "do nothing" in p and "length" in p and "fit one option better" in p
+
+
+def test_preference_pair_needs_two_different_questions() -> None:
+    with pytest.raises(ValueError, match="identical"):
+        d.parse_extraction(d.Source.PREFERENCE, json.dumps({"situation": "s", "question": "Q?", "negated": "q?"}))
+
+
+class Oracle:
+    """A judge that knows every answer, with the given confidence."""
+
+    name = "oracle"
+
+    def __init__(self, p: float) -> None:
+        self.p = p
+
+    def predict(self, item):
+        import numpy as np
+
+        k = len(item.options)
+        v = np.full(k, (1 - self.p) / (k - 1))
+        v[item.label] = self.p
+        return v
+
+
+def test_judge_drops_choice_items_answerable_cold_but_never_preferences(tmp_path) -> None:
+    def fake(prompt: str) -> str:
+        return PREFERENCE if "preference" in prompt.split("\n")[0] else DECISION
+
+    records = [rec(1), rec(2, "preference")]
+    built, tally = build_all(records, fake, Cache(tmp_path / "c.jsonl", "v"), 0.34, judge=Oracle(0.95), max_judge=0.8)
+    assert [b.candidate.source for b in built] == [d.Source.PREFERENCE]
+    assert tally["decision: dropped, judge answers it cold"] == 1
+    kept, _ = build_all(records, fake, Cache(tmp_path / "c.jsonl", "v"), 0.34, judge=Oracle(0.5), max_judge=0.8)
+    assert len(kept) == 2
