@@ -20,7 +20,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="jev-train-readout")
     ap.add_argument("train", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--val", type=Path, help="validation items for the temperature fit")
+    ap.add_argument("--val", type=Path, help="validation items: picks the best epoch and fits the temperature")
     ap.add_argument("--model", default=d.model, help="pretrained encoder (Hugging Face id)")
     ap.add_argument("--max-len", type=int, default=d.max_len)
     ap.add_argument("--epochs", type=int, default=d.epochs)
@@ -56,19 +56,12 @@ def main(argv: list[str] | None = None) -> int:
     resume = None if args.fresh else r.load_checkpoint(args.out)
     if resume is not None:
         print(f"resuming from {args.out / r.CHECKPOINT_FILE} after epoch {len(resume['history'])}", file=sys.stderr)
-    history = r.train(
-        model,
-        tokenize,
-        train_items,
-        cfg,
-        progress,
-        on_epoch=lambda state: r.save_checkpoint(state, args.out),
-        resume=resume,
-    )
-    temperature = r.fit_readout_temperature(model, tokenize, val_items)
-    r.save(model, args.out, cfg, temperature, history)
+    tracker = r.BestEpoch(model, tokenize, val_items, args.out, cfg, resume, log=lambda m: print(m, file=sys.stderr))
+    history = r.train(model, tokenize, train_items, cfg, progress, on_epoch=tracker, resume=resume)
+    if not val_items:
+        r.save(model, args.out, cfg, 1.0, history)
     (args.out / r.CHECKPOINT_FILE).unlink(missing_ok=True)
-    print(f"saved {args.out}: loss per epoch {[round(h, 4) for h in history]}, temperature {temperature:.3f}")
+    print(f"saved {args.out}: loss per epoch {[round(h, 4) for h in history]}, {tracker.summary()}")
     return 0
 
 

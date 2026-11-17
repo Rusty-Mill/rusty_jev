@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from jev_eval.calibrate import apply_temperature, fit_temperature
-from jev_eval.metrics import Vec
+from jev_eval.metrics import Vec, nll
 from jev_eval.progress import Progress
 from jev_eval.schema import Item
 
@@ -124,8 +124,8 @@ def train(
         torch.set_rng_state(resume["torch_rng"])
         order = list(resume["order"])
         history = list(resume["history"])
-    model.train()
     for epoch in range(len(history), cfg.epochs):
+        model.train()
         rng.shuffle(order)
         total = 0.0
         for step in range(steps):
@@ -171,6 +171,46 @@ def load_checkpoint(out: Path) -> dict[str, Any] | None:
     return torch.load(path, weights_only=False)
 
 
+class BestEpoch:
+    """Epoch hook: checkpoint, score on val, and keep the model from the best epoch so far.
+
+    With val items the saved model is the epoch with the lowest tempered val NLL, not the last.
+    Val scores ride along in the checkpoint, so a resumed run keeps its best-so-far.
+    """
+
+    def __init__(
+        self,
+        model: Readout,
+        tokenize: Tokenize,
+        val: Sequence[Item],
+        out: Path,
+        cfg: TrainConfig,
+        resume: dict[str, Any] | None = None,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        self._model, self._tokenize, self._val, self._out, self._cfg = model, tokenize, val, out, cfg
+        self._log = log
+        self.val_nll: list[float] = list((resume or {}).get("val_nll", []))
+
+    def __call__(self, state: dict[str, Any]) -> None:
+        if self._val:
+            score, temperature = validate(self._model, self._tokenize, self._val)
+            self.val_nll.append(score)
+            if self._log is not None:
+                self._log(f"epoch {len(self.val_nll)}: val nll {score:.4f} at T={temperature:.3f}")
+            if score <= min(self.val_nll):
+                extra = {"best_epoch": len(self.val_nll), "val_nll_history": list(self.val_nll)}
+                save(self._model, self._out, self._cfg, temperature, state["history"], extra)
+        save_checkpoint({**state, "val_nll": list(self.val_nll)}, self._out)
+
+    def summary(self) -> str:
+        """One line on which epoch was kept and why."""
+        if not self.val_nll:
+            return "no val set: kept last epoch, temperature 1.0"
+        best = min(range(len(self.val_nll)), key=self.val_nll.__getitem__)
+        return f"val nll per epoch {[round(v, 4) for v in self.val_nll]}, kept epoch {best + 1}"
+
+
 @torch.no_grad()
 def predict_raw(model: Readout, tokenize: Tokenize, item: Item) -> Vec:
     """Untempered option distribution for one item."""
@@ -194,10 +234,21 @@ class ReadoutPredictor:
 
 def fit_readout_temperature(model: Readout, tokenize: Tokenize, val: Sequence[Item]) -> float:
     """Temperature that minimises validation NLL; 1.0 when there is no validation set."""
+    return validate(model, tokenize, val)[1]
+
+
+def validate(model: Readout, tokenize: Tokenize, val: Sequence[Item]) -> tuple[float, float]:
+    """(validation NLL after temperature fitting, that temperature). (nan, 1.0) without val items.
+
+    Scoring the tempered NLL keeps model selection from penalising mere overconfidence,
+    which the temperature removes anyway.
+    """
     if not val:
-        return 1.0
+        return float("nan"), 1.0
     preds = [predict_raw(model, tokenize, i) for i in val]
-    return fit_temperature(preds, [np.asarray(i.target, dtype=np.float64) for i in val])
+    targets = [np.asarray(i.target, dtype=np.float64) for i in val]
+    t = fit_temperature(preds, targets)
+    return nll([apply_temperature(p, t) for p in preds], targets), t
 
 
 # ---- Hugging Face wiring: the only part that knows about transformers ----
@@ -224,15 +275,22 @@ def hf_readout(model_name: str) -> Readout:
     return Readout(encoder, int(encoder.config.hidden_size))
 
 
-def save(model: Readout, out: Path, cfg: TrainConfig, temperature: float, history: list[float]) -> None:
-    """Encoder and tokenizer via save_pretrained, head weights, and a JSON config."""
+def save(
+    model: Readout,
+    out: Path,
+    cfg: TrainConfig,
+    temperature: float,
+    history: list[float],
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Encoder and tokenizer via save_pretrained, head weights, and a JSON config (plus `extra`)."""
     from transformers import AutoTokenizer
 
     out.mkdir(parents=True, exist_ok=True)
     model.encoder.save_pretrained(out / "encoder")
     AutoTokenizer.from_pretrained(cfg.model).save_pretrained(out / "encoder")
     torch.save(model.head.state_dict(), out / HEAD_FILE)
-    meta: dict[str, Any] = {"train": asdict(cfg), "temperature": temperature, "loss_history": history}
+    meta: dict[str, Any] = {"train": asdict(cfg), "temperature": temperature, "loss_history": history, **(extra or {})}
     (out / CONFIG_FILE).write_text(json.dumps(meta, indent=1), encoding="utf-8")
 
 

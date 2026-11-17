@@ -58,9 +58,17 @@ Add `--progress` to any run for progress and ETA on stderr (`--progress-every SE
 .venv/bin/jev-build-remind-me ~/remind-me-export.jsonl ../data/remind-me-m1 --per-type 100 \
   --max-train-per-type 300 --val-frac 0.1
 .venv/bin/jev-train-readout ../data/remind-me-m1/train.jsonl ../runs/readout-m1 \
-  --val ../data/remind-me-m1/val.jsonl --epochs 2 --threads 16 --progress
+  --val ../data/remind-me-m1/val.jsonl --epochs 6 --max-len 384 --batch-items 2 --threads 16 --progress
 .venv/bin/jev-eval ../data/remind-me-m1/test.jsonl --predictor readout --model ../runs/readout-m1 --perm-probes 50
 ```
 
 Each (state, question + option) pair is scored on its own, so shuffling options cannot
 change the result and any number of options works.
+
+Training writes `checkpoint.pt` after every epoch and resumes from it if rerun (`--fresh`
+ignores it). With `--val`, each epoch is scored by tempered val NLL and the best epoch, not
+the last, is what gets saved. On ai, run it as a memory-capped unit so an OOM kills only the job:
+`systemd-run --user --unit=jev-train -p MemoryMax=20G ...`.
+
+First result (448 test items): 4 epochs, max-len 192: acc 0.605, NLL 1.19, ECE 0.055, AURC 0.205,
+order drift 0; TF-IDF 0.493 / 1.51; calibrated Qwen3.6-35B 0.379 / 1.82.
