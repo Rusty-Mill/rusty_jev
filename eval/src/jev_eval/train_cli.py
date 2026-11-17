@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=d.threads)
     ap.add_argument("--progress", action="store_true")
     ap.add_argument("--progress-every", type=float, default=10.0)
+    ap.add_argument("--fresh", action="store_true", help="ignore an existing checkpoint in OUT_DIR")
     args = ap.parse_args(argv)
 
     cfg = r.TrainConfig(
@@ -52,9 +53,21 @@ def main(argv: list[str] | None = None) -> int:
 
     model = r.hf_readout(cfg.model)
     tokenize = r.hf_tokenizer(cfg.model, cfg.max_len)
-    history = r.train(model, tokenize, train_items, cfg, progress)
+    resume = None if args.fresh else r.load_checkpoint(args.out)
+    if resume is not None:
+        print(f"resuming from {args.out / r.CHECKPOINT_FILE} after epoch {len(resume['history'])}", file=sys.stderr)
+    history = r.train(
+        model,
+        tokenize,
+        train_items,
+        cfg,
+        progress,
+        on_epoch=lambda state: r.save_checkpoint(state, args.out),
+        resume=resume,
+    )
     temperature = r.fit_readout_temperature(model, tokenize, val_items)
     r.save(model, args.out, cfg, temperature, history)
+    (args.out / r.CHECKPOINT_FILE).unlink(missing_ok=True)
     print(f"saved {args.out}: loss per epoch {[round(h, 4) for h in history]}, temperature {temperature:.3f}")
     return 0
 

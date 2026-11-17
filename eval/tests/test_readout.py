@@ -107,3 +107,41 @@ def test_hf_round_trip(tmp_path) -> None:
     assert loaded.temperature == 1.5
     expected = r.ReadoutPredictor(m, tok, 1.5, "x").predict(data()[0])
     assert loaded.predict(data()[0]) == pytest.approx(expected, abs=1e-5)
+
+
+class Crash(Exception):
+    pass
+
+
+def test_resume_from_checkpoint_matches_uninterrupted_run(tmp_path) -> None:
+    cfg = r.TrainConfig(epochs=3, batch_items=5, lr_encoder=1e-2, lr_head=1e-2)
+    full = model()
+    full_history = r.train(full, tokenize, data(), cfg)
+
+    def crash_after_first(state: dict) -> None:
+        r.save_checkpoint(state, tmp_path)
+        raise Crash
+
+    with pytest.raises(Crash):
+        r.train(model(), tokenize, data(), cfg, on_epoch=crash_after_first)
+    state = r.load_checkpoint(tmp_path)
+    assert state is not None and len(state["history"]) == 1
+    assert not (tmp_path / (r.CHECKPOINT_FILE + ".tmp")).exists()
+
+    resumed = model()
+    history = r.train(resumed, tokenize, data(), cfg, resume=state)
+    assert history == pytest.approx(full_history)
+    for a, b in zip(full.state_dict().values(), resumed.state_dict().values(), strict=True):
+        assert torch.allclose(a, b)
+
+
+def test_resume_refuses_different_settings(tmp_path) -> None:
+    cfg = r.TrainConfig(epochs=1, batch_items=6)
+    r.train(model(), tokenize, data(), cfg, on_epoch=lambda s: r.save_checkpoint(s, tmp_path))
+    state = r.load_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="different training settings"):
+        r.train(model(), tokenize, data(), r.TrainConfig(epochs=2, batch_items=6), resume=state)
+
+
+def test_load_checkpoint_is_none_when_absent(tmp_path) -> None:
+    assert r.load_checkpoint(tmp_path) is None
