@@ -87,7 +87,7 @@ leaves the machine. Extraction replies are cached (`extract-cache-v1.jsonl`), so
 - Decision memory → Choice: the situation before the call, the path taken plus 1–4 real
   alternatives (shuffled per item). Items with a surface cue are dropped: the situation echoes the
   answer (`--max-leak`), the answer is much longer (`--max-length-ratio`), or a different model
-  answers it cold with confidence over `--max-judge` (`--judge-model`; keep it distinct from the baselines).
+  answers it cold with confidence over `--max-judge` (0.9; preference pairs too, outcome items never) (`--judge-model`; keep it distinct from the baselines).
 - Preference memory → a Noul polarity pair (`pair_id`): a question answered yes and its negation.
 - Decision with an `outcome` → Noul "did this decision hold up?" (`done` = yes, `superseded` = no).
 - Split per project by time: each project's newest records are test, so test asks about later choices.
