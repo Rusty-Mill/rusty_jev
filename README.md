@@ -8,8 +8,8 @@ Plan, in order, each gated on beating the previous step on real decisions:
 
 | Step | What | Status |
 |---|---|---|
-| M0 | Eval harness and LLM-logprob baseline | in progress (`eval/`) |
-| M1 | Order-free readout: pretrained encoder scores each option, trained with log loss + Brier | in progress (`readout.py`) |
+| M0 | Eval harness and LLM-logprob baseline | done ([results](docs/results-m0-m1.md)) |
+| M1 | Order-free readout: pretrained encoder scores each option, trained with log loss + Brier | done: acc 0.605 vs TF-IDF 0.493 ([results](docs/results-m0-m1.md)) |
 | M2 | Calibrated LoRA fine-tune (log loss + Brier + RPS) | – |
 | M3 | Rust serving behind a typed API | – |
 
