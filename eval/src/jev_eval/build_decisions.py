@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, help="only the first N records")
     ap.add_argument("--sample", type=int, help="a seeded random N of the eligible candidates (a dry run)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--judge-model", help="answer each Choice cold with this server model; drop items it finds obvious")
+    ap.add_argument("--judge-model", help="answer each Choice and preference question cold with this server model; drop records it finds obvious (outcome items are exempt)")
     ap.add_argument("--max-judge", type=float, default=0.9, help="drop when the judge gives the answer more than this")
     ap.add_argument("--progress", action="store_true")
     ap.add_argument("--progress-every", type=float, default=10.0)
