@@ -216,8 +216,23 @@ def leak(situation: str, options: tuple[str, ...], answer: int) -> float:
     return share(answer) - best_other
 
 
-def build(candidate: Candidate, extraction: Extraction | None, max_leak: float) -> Built | None:
-    """Items for one candidate, or None when they would leak. Outcome items need no extraction."""
+def length_ratio(options: tuple[str, ...], answer: int) -> float:
+    """Answer length in words over the longest alternative's: a cue when well above 1."""
+    longest_other = max(len(o.split()) for i, o in enumerate(options) if i != answer)
+    return len(options[answer].split()) / max(longest_other, 1)
+
+
+def build(
+    candidate: Candidate,
+    extraction: Extraction | None,
+    max_leak: float,
+    max_length_ratio: float = float("inf"),
+) -> Built | None:
+    """Items for one candidate, or None when a surface cue gives the answer away.
+
+    Cues: the situation echoes the answer (`leak`), or the answer is much longer than every
+    alternative (`length_ratio`). Outcome items need no extraction.
+    """
     cid = f"{candidate.source.value}:{candidate.record_id}"
     if candidate.source is Source.OUTCOME:
         target = (1.0, 0.0) if candidate.outcome else (0.0, 1.0)
@@ -230,6 +245,8 @@ def build(candidate: Candidate, extraction: Extraction | None, max_leak: float) 
         no = Item(f"{cid}:neg", Kind.NOUL, extraction.situation, extraction.negated, YES_NO, (0.0, 1.0), cid)
         return Built(candidate, (yes, no))
     if leak(extraction.situation, extraction.options, 0) > max_leak:
+        return None
+    if length_ratio(extraction.options, 0) > max_length_ratio:
         return None
     k = len(extraction.options)
     target = tuple(1.0 if i == 0 else 0.0 for i in range(k))

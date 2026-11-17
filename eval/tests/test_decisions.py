@@ -113,6 +113,27 @@ def test_build_all_caches_and_tallies(tmp_path) -> None:
 
 def test_prompts_carry_the_memory_and_refuse_outcomes() -> None:
     c = d.candidates(rec(7), [])[0]
-    assert "memory 7" in prompt_for(c) and "must not state" in prompt_for(c)
+    assert "memory 7" in prompt_for(c) and "Do not name" in prompt_for(c)
     with pytest.raises(ValueError):
         prompt_for(d.Candidate("r", d.Source.OUTCOME, "p", "", "t", True))
+
+
+def test_length_cue_drops_an_answer_much_longer_than_every_alternative() -> None:
+    long = json.dumps({**json.loads(DECISION), "chosen": "A SQLite table polled by small workers with retries and backoff"})
+    c = d.candidates(rec(1), [])[0]
+    ex = d.parse_extraction(d.Source.DECISION, long)
+    assert d.length_ratio(ex.options, 0) > 1.5
+    assert d.build(c, ex, max_leak=0.34, max_length_ratio=1.5) is None
+    assert d.build(c, ex, max_leak=0.34) is not None
+
+
+def test_sample_takes_a_seeded_subset(tmp_path) -> None:
+    records = [rec(n) for n in range(20)]
+    built, _ = build_all(records, lambda p: DECISION, Cache(tmp_path / "c.jsonl", "v"), 0.34, sample=5, seed=1)
+    again, _ = build_all(records, lambda p: DECISION, Cache(tmp_path / "c2.jsonl", "v"), 0.34, sample=5, seed=1)
+    assert len(built) == 5 and [b.candidate.record_id for b in built] == [b.candidate.record_id for b in again]
+
+
+def test_decision_prompt_forbids_strawmen_and_length_cues() -> None:
+    p = prompt_for(d.candidates(rec(1), [])[0])
+    assert "do nothing" in p and "length" in p and "only fit the chosen option" in p

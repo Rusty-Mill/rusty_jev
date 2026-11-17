@@ -20,7 +20,9 @@ from jev_eval.decisions import Candidate, Source
 Complete = Callable[[str], str]
 """prompt -> raw model text (expected to be one JSON object)."""
 
-DECISION_PROMPT = """You turn one recorded decision into a multiple-choice question about it.
+DECISION_PROMPT = """You turn one recorded decision into a fair multiple-choice question about it.
+A reader will see only the situation, the question and the options, and must guess which
+option was chosen. The question is fair only if guessing needs judgement, not surface cues.
 
 Decision memory:
 <<<
@@ -31,14 +33,19 @@ Return one JSON object:
 {{"situation": "...", "question": "...", "chosen": "...", "alternatives": ["...", "..."]}}
 
 Rules:
-- situation: 1-4 sentences describing the context and constraints BEFORE the decision was made.
-  It must not state, hint at or name the option that was chosen, nor the reason it won.
-- question: what had to be decided, phrased as a question.
-- chosen: the option that was actually taken, in a short neutral phrase (under 15 words).
-- alternatives: 1-4 other options that were realistically on the table, each a short neutral
-  phrase in the same style and length as `chosen`. Prefer alternatives the memory mentions;
-  otherwise use credible ones a competent engineer would weigh. No strawmen.
-- If the memory does not contain a real choice, return {{"skip": true, "reason": "..."}}.
+- situation: 1-4 sentences on the context, goal and constraints BEFORE the decision.
+  Do not name, describe or hint at the chosen option. Do not include facts, tools or project
+  names that only fit the chosen option, or that rule out the others. Leave out the reason it won.
+- question: what had to be decided, as a neutral question.
+- chosen: the option actually taken, as a short neutral phrase.
+- alternatives: 2-3 other options a competent engineer in this situation would seriously weigh.
+  Use the alternatives the memory mentions or implies first ("instead of", "over", "rather than").
+  Each must be a real, workable approach: never "do nothing", "abandon it", "keep the status quo"
+  or a deliberately bad or overcomplicated plan, and never a rewording of another option.
+- All options, chosen included, must match in style, length (within a few words) and level
+  of detail, so that the longest or most specific option is not a giveaway.
+- If the memory has no real choice, or no fair alternatives exist, return
+  {{"skip": true, "reason": "..."}}.
 """
 
 PREFERENCE_PROMPT = """You turn one recorded preference into a pair of yes/no questions.
