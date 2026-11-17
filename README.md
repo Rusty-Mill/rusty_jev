@@ -10,7 +10,7 @@ Plan, in order, each gated on beating the previous step on real decisions:
 |---|---|---|
 | M0 | Eval harness and LLM-logprob baseline | done ([results](docs/results-m0-m1.md)) |
 | M1 | Order-free readout: pretrained encoder scores each option, trained with log loss + Brier | done: acc 0.605 vs TF-IDF 0.493 ([results](docs/results-m0-m1.md)) |
-| M2 | Calibrated LoRA fine-tune (log loss + Brier + RPS) | – |
+| M2 | Real decision eval set from your own memories, then readout vs calibrated LoRA | in progress (`decisions.py`) |
 | M3 | Rust serving behind a typed API | – |
 
 ## eval/
@@ -72,3 +72,20 @@ the last, is what gets saved. On ai, run it as a memory-capped unit so an OOM ki
 
 First result (448 test items): 4 epochs, max-len 192: acc 0.605, NLL 1.19, ECE 0.055, AURC 0.205,
 order drift 0; TF-IDF 0.493 / 1.51; calibrated Qwen3.6-35B 0.379 / 1.82.
+
+## M2 decision eval set
+
+Built from your own decision, preference and outcome memories by a local LLM, so nothing
+leaves the machine. Extraction replies are cached (`extract-cache-v1.jsonl`), so reruns are free.
+
+```sh
+.venv/bin/jev-build-decisions ~/remind-me-export.jsonl ../data/decisions \
+  --base-url http://localhost:8080/v1 --model qwen3.6-35b-a3b --progress
+.venv/bin/jev-review ../data/decisions/test.jsonl ../data/decisions/review.html   # hand-check, then download reviewed.jsonl
+```
+
+- Decision memory → Choice: the situation before the call, the path taken plus 1–4 real
+  alternatives (shuffled per item). Items whose situation echoes the answer are dropped (`--max-leak`).
+- Preference memory → a Noul polarity pair (`pair_id`): a question answered yes and its negation.
+- Decision with an `outcome` → Noul "did this decision hold up?" (`done` = yes, `superseded` = no).
+- Split per project by time: each project's newest records are test, so test asks about later choices.
