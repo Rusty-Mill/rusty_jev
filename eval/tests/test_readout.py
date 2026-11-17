@@ -1,4 +1,5 @@
 import itertools
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -145,3 +146,53 @@ def test_resume_refuses_different_settings(tmp_path) -> None:
 
 def test_load_checkpoint_is_none_when_absent(tmp_path) -> None:
     assert r.load_checkpoint(tmp_path) is None
+
+
+def test_validate_scores_tempered_nll() -> None:
+    m = model()
+    nll_score, t = r.validate(m, tokenize, data())
+    assert t > 0 and 0 < nll_score <= np.log(3) + 1e-6  # temperature fit can only beat uniform-ish raw
+    assert r.validate(m, tokenize, []) == (pytest.approx(float("nan"), nan_ok=True), 1.0)
+
+
+def test_best_epoch_keeps_lowest_val_nll_and_survives_resume(tmp_path, monkeypatch) -> None:
+    saved: list[dict] = []
+    monkeypatch.setattr(r, "save", lambda m, out, cfg, t, hist, extra=None: saved.append(extra))
+    scores = iter([(1.0, 1.0), (0.8, 1.2), (0.9, 1.5), (0.7, 2.0)])
+    monkeypatch.setattr(r, "validate", lambda *a: next(scores))
+    cfg = r.TrainConfig(epochs=3, batch_items=6)
+    hook = r.BestEpoch(model(), tokenize, data(), tmp_path, cfg)
+    for epoch in range(3):
+        hook({"history": [1.0] * (epoch + 1)})
+    assert [e["best_epoch"] for e in saved] == [1, 2]  # epoch 3 (0.9) is worse than epoch 2
+    assert "kept epoch 2" in hook.summary()
+
+    resumed = r.BestEpoch(model(), tokenize, data(), tmp_path, cfg, resume=r.load_checkpoint(tmp_path))
+    assert resumed.val_nll == [1.0, 0.8, 0.9]
+    resumed({"history": [1.0] * 4})
+    assert saved[-1] == {"best_epoch": 4, "val_nll_history": [1.0, 0.8, 0.9, 0.7]}
+
+
+def test_best_epoch_without_val_only_checkpoints(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(r, "save", lambda *a, **k: pytest.fail("no val set: nothing to select"))
+    hook = r.BestEpoch(model(), tokenize, [], tmp_path, r.TrainConfig())
+    hook({"history": [1.0]})
+    assert r.load_checkpoint(tmp_path)["val_nll"] == []
+    assert hook.summary().startswith("no val set")
+
+
+def test_resume_refuses_a_different_val_set(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(r, "save", lambda *a, **k: None)
+    monkeypatch.setattr(r, "validate", lambda *a: (0.5, 1.0))
+    cfg = r.TrainConfig(epochs=2)
+    r.BestEpoch(model(), tokenize, data(), tmp_path, cfg)({"history": [1.0]})
+    state = r.load_checkpoint(tmp_path)
+    assert r.BestEpoch(model(), tokenize, data(), tmp_path, cfg, resume=state).val_nll == [0.5]
+    with pytest.raises(ValueError, match="different val set"):
+        r.BestEpoch(model(), tokenize, data()[:-1], tmp_path, cfg, resume=state)
+
+
+def test_resume_refuses_checkpoint_without_val_scores() -> None:
+    legacy = {"history": [1.0, 0.9]}  # written before per-epoch validation existed
+    with pytest.raises(ValueError, match="lacks per-epoch val scores"):
+        r.BestEpoch(model(), tokenize, data(), Path("."), r.TrainConfig(), resume=legacy)
