@@ -10,7 +10,7 @@ Plan, in order, each gated on beating the previous step on real decisions:
 |---|---|---|
 | M0 | Eval harness and LLM-logprob baseline | done ([results](docs/results-m0-m1.md)) |
 | M1 | Order-free readout: pretrained encoder scores each option, trained with log loss + Brier | done: acc 0.605 vs TF-IDF 0.493 ([results](docs/results-m0-m1.md)) |
-| M2 | Real decision eval set from your own memories, then readout vs calibrated LoRA | in progress (`decisions.py`) |
+| M2 | Real decision eval set from your own memories, then readout vs calibrated LoRA | in progress: set built and hand-reviewed (95 items); blend of readout and all-orders 35B best on NLL, −0.18 vs the calibrated 35B ([results](docs/results-m2.md)); LoRA not yet run |
 | M3 | Rust serving behind a typed API | – |
 
 ## eval/
@@ -91,3 +91,10 @@ leaves the machine. Extraction replies are cached (`extract-cache-v1.jsonl`), so
 - Preference memory → a Noul polarity pair (`pair_id`): a question answered yes and its negation.
 - Decision with an `outcome` → Noul "did this decision hold up?" (`done` = yes, `superseded` = no).
 - Split per project by time: each project's newest records are test, so test asks about later choices.
+
+Letter scorers (`server`, `llm`) take `--orders all` to average over every option ordering
+(`--order-cap`, default 24, samples above that and always keeps the cyclic rotations), and
+score each prompt once (`--no-memo` turns that off), so drift is exactly 0. `--predictor blend`
+fits a log-linear blend of an untempered `--readout` and the server scorer on `--calibrate`.
+`--compare-to OTHER.json` adds a paired bootstrap of the NLL difference; `--only-ids FILE`
+scores a subset. Commands and results: [docs/results-m2.md](docs/results-m2.md).

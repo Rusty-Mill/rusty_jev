@@ -64,6 +64,14 @@ def test_output_is_exactly_permutation_equivariant() -> None:
         assert q == pytest.approx(p[list(order)], abs=1e-6)
 
 
+def test_predictor_is_bit_identical_under_any_option_order() -> None:
+    pred = r.ReadoutPredictor(model(), tokenize, 1.3, "tiny")
+    base = item(0, "we decided because the server", 0)
+    p = pred.predict(base)
+    for order in itertools.permutations(range(3)):
+        assert np.array_equal(pred.predict(base.permuted(order)), p[list(order)])
+
+
 def test_training_lowers_loss_and_learns() -> None:
     m = model()
     cfg = r.TrainConfig(epochs=30, batch_items=6, lr_encoder=1e-2, lr_head=1e-2)
@@ -73,7 +81,7 @@ def test_training_lowers_loss_and_learns() -> None:
     assert calls[-1] == ("train e30", 4, 4)
     report = evaluate(data(), r.ReadoutPredictor(m, tokenize, 1.0, "tiny"), perm_probes=6)
     assert report.overall["accuracy"] == 1.0
-    assert report.perm_drift == pytest.approx(0.0, abs=1e-6)
+    assert report.perm_drift == 0.0
 
 
 def test_proper_loss_minimised_at_target() -> None:

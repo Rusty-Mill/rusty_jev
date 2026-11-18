@@ -26,7 +26,7 @@ def _features(components: Sequence[Vec]) -> NDArray[np.float64]:
 
 def _softmax(z: Vec) -> Vec:
     e = np.exp(z - z.max())
-    return e / e.sum()
+    return e / np.sort(e).sum()  # sorted sum: bit-identical under option permutation
 
 
 def log_linear(components: Sequence[Vec], weights: Sequence[float]) -> Vec:

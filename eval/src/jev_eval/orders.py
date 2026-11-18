@@ -82,13 +82,31 @@ def rotate_average(item: Item, rotations: int, one_order: OneOrder) -> Vec:
 def all_orders_average(item: Item, cap: int, seed: int, one_order: OneOrder) -> Vec:
     """Average `one_order` over all (or `cap` sampled) orderings, independent of the item's order."""
     k = len(item.options)
-    canon = sorted(range(k), key=lambda i: item.options[i])  # canon[c]: item index of c-th option by text
+    canon = text_order(item)  # canon[c]: item index of the c-th option by text
     total = np.zeros(k)  # indexed by canonical position
     for perm in orderings(k, cap, seed):
         total[list(perm)] += one_order(item.permuted(tuple(canon[c] for c in perm)))
     total /= total.sum()
     out = np.empty(k)
-    out[canon] = total
+    out[list(canon)] = total
+    return out
+
+
+def text_order(item: Item) -> tuple[int, ...]:
+    """Item indices of the options sorted by text: a canonical order shared by every shuffle."""
+    return tuple(sorted(range(len(item.options)), key=lambda i: item.options[i]))
+
+
+def in_text_order(item: Item, predict: OneOrder) -> Vec:
+    """Run `predict` on the item with options in text order and map the result back.
+
+    Everything `predict` does (batching, normalising) then happens in the same order for any
+    shuffle of the item, so its output is bit-identical under option permutation.
+    """
+    canon = text_order(item)
+    p = predict(item.permuted(canon))
+    out = np.empty_like(p)
+    out[list(canon)] = p
     return out
 
 

@@ -102,3 +102,32 @@ def test_policy_validation_and_config_tag() -> None:
         OrderPolicy("random")
     assert ServerConfig().policy.tag == "rot2"
     assert ServerConfig(orders="all", order_cap=24).policy.tag == "perm24"
+
+
+def test_calibrated_blend_of_all_orders_scorer_has_exactly_zero_drift() -> None:
+    from jev_eval.blend import LogLinearBlend
+    from jev_eval.calibrate import Calibrated
+
+    class AllOrders:
+        name = "letters"
+
+        def __init__(self) -> None:
+            self._score = PromptMemo(biased_scorer)
+
+        def predict(self, item: Item) -> Vec:
+            return average(item, OrderPolicy("all"), self._score)
+
+    class Content:
+        """Order-equivariant like the readout: each option scored on its own."""
+
+        name = "content"
+
+        def predict(self, item: Item) -> Vec:
+            p = np.array([1.0 + np.sin(int(o[3:])) ** 2 for o in item.options])
+            return p / np.sort(p).sum()
+
+    items = [choice(k, f"i{k}{n}") for k in (2, 3, 4, 5, 7) for n in range(4)]
+    blend = LogLinearBlend([Content(), AllOrders()], [0.7, 0.33])
+    assert evaluate(items, blend, perm_probes=len(items)).perm_drift == 0.0
+    calibrated = Calibrated(AllOrders(), items)
+    assert evaluate(items, calibrated, perm_probes=len(items)).perm_drift == 0.0
