@@ -16,14 +16,18 @@ from typing import Any
 
 import numpy as np
 
-from jev_eval.llm import LETTERS, render, rotate_average
+from jev_eval.llm import LETTERS, ordered_average, render
+from jev_eval.orders import OrderPolicy, PromptMemo
 from jev_eval.metrics import Vec
 from jev_eval.schema import Item
 
 
 @dataclass(frozen=True)
 class ServerConfig:
-    """Server settings. `floor` is the probability given to letters outside the top-k."""
+    """Server settings. `floor` is the probability given to letters outside the top-k.
+
+    `orders`, `order_cap`, `order_seed` and `memo` work as in `LlmConfig`.
+    """
 
     base_url: str = "http://localhost:8080/v1"
     model: str = "qwen3.6-35b-a3b"
@@ -32,6 +36,14 @@ class ServerConfig:
     top_logprobs: int = 20
     floor: float = 1e-6
     timeout_s: float = 300.0
+    orders: str = "rotations"
+    order_cap: int = 24
+    order_seed: int = 0
+    memo: bool = True
+
+    @property
+    def policy(self) -> OrderPolicy:
+        return OrderPolicy(self.orders, self.rotations, self.order_cap, self.order_seed)
 
 
 def letter_mass(top: list[dict[str, Any]], k: int, floor: float) -> Vec:
@@ -58,7 +70,8 @@ class ServerLetterLogprob:
 
     def __init__(self, cfg: ServerConfig) -> None:
         self._cfg = cfg
-        self.name = f"server:{cfg.model}:rot{cfg.rotations}"
+        self.name = f"server:{cfg.model}:{cfg.policy.tag}"
+        self._score = PromptMemo(self._one_order) if cfg.memo else self._one_order
 
     def _request(self, prompt: str) -> dict[str, Any]:
         payload = {
@@ -87,4 +100,4 @@ class ServerLetterLogprob:
         return letter_mass(parse_top_logprobs(body), len(item.options), self._cfg.floor)
 
     def predict(self, item: Item) -> Vec:
-        return rotate_average(item, self._cfg.rotations, self._one_order)
+        return ordered_average(item, self._cfg.policy, self._score)
