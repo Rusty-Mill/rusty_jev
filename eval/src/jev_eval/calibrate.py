@@ -22,7 +22,7 @@ def apply_temperature(p: Vec, t: float) -> Vec:
         raise ValueError(f"temperature must be positive, got {t}")
     logits = np.log(np.clip(p, EPS, 1.0)) / t
     w = np.exp(logits - logits.max())
-    return w / w.sum()
+    return w / np.sort(w).sum()  # sorted sum: bit-identical under option permutation
 
 
 def fit_temperature(preds: Sequence[Vec], targets: Sequence[Vec], lo: float = 0.05, hi: float = 20.0) -> float:

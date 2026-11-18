@@ -2,8 +2,8 @@
 
 This is what a Jev-like model has to beat. One probability per option comes from a
 single next-token distribution (no generation), renormalised over the listed options
-and averaged over cyclic option rotations to cancel position bias. Two backends share
-the prompt and rotation logic: a local Hugging Face model and an OpenAI-compatible
+and averaged over option orders (see `orders`) to cancel position bias. Two backends share
+the prompt and ordering logic: a local Hugging Face model and an OpenAI-compatible
 server (llama.cpp / llama-swap) that returns top logprobs.
 """
 
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from jev_eval.metrics import Vec
+from jev_eval.orders import OrderPolicy, PromptMemo, average
 from jev_eval.schema import Item
 
 LETTERS = string.ascii_uppercase
@@ -29,26 +30,31 @@ def render(item: Item, max_state_chars: int) -> str:
     return f"State:\n{state}\n\nQuestion: {item.question}\nOptions:\n" + "\n".join(lines) + f"\n\n{INSTRUCTION}"
 
 
-def rotate_average(item: Item, rotations: int, one_order: Callable[[Item], Vec]) -> Vec:
-    """Average `one_order` over cyclic rotations of the options, in the item's own order."""
+def ordered_average(item: Item, policy: OrderPolicy, one_order: Callable[[Item], Vec]) -> Vec:
+    """Average a one-order letter scorer over the option orders `policy` selects."""
     k = len(item.options)
     if k > len(LETTERS):
         raise ValueError(f"{item.id}: letter baseline supports at most {len(LETTERS)} options, got {k}")
-    total = np.zeros(k)
-    for r in range(min(rotations, k)):
-        order = tuple((i + r) % k for i in range(k))
-        total[list(order)] += one_order(item.permuted(order))
-    return total / total.sum()
+    return average(item, policy, one_order)
 
 
 @dataclass(frozen=True)
 class LlmConfig:
-    """Local-model settings. `rotations` = how many cyclic option orders to average (1 = none)."""
+    """Local-model settings. `orders` is `rotations` (the first `rotations` cyclic orders) or
+    `all` (every ordering, sampled down to `order_cap`); `memo` scores each prompt once."""
 
     model: str = "Qwen/Qwen2.5-0.5B-Instruct"
     rotations: int = 2
     max_state_chars: int = 4000
     threads: int = 4
+    orders: str = "rotations"
+    order_cap: int = 24
+    order_seed: int = 0
+    memo: bool = True
+
+    @property
+    def policy(self) -> OrderPolicy:
+        return OrderPolicy(self.orders, self.rotations, self.order_cap, self.order_seed)
 
 
 class LetterLogprob:
@@ -66,7 +72,8 @@ class LetterLogprob:
         dtype = torch.bfloat16 if self._device == "cuda" else torch.float32
         self._model = AutoModelForCausalLM.from_pretrained(cfg.model, dtype=dtype).to(self._device).eval()
         self._letter_ids = [self._ids_for(c) for c in LETTERS]
-        self.name = f"llm:{cfg.model}:rot{cfg.rotations}:{self._device}"
+        self.name = f"llm:{cfg.model}:{cfg.policy.tag}:{self._device}"
+        self._score = PromptMemo(self._one_order) if cfg.memo else self._one_order
 
     def _ids_for(self, letter: str) -> list[int]:
         ids = {self._tok.encode(v, add_special_tokens=False)[0] for v in (letter, " " + letter)}
@@ -83,4 +90,4 @@ class LetterLogprob:
         return mass / mass.sum()
 
     def predict(self, item: Item) -> Vec:
-        return rotate_average(item, self._cfg.rotations, self._one_order)
+        return ordered_average(item, self._cfg.policy, self._score)

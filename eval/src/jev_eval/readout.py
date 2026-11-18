@@ -24,6 +24,7 @@ from torch import nn
 from jev_eval.calibrate import apply_temperature, fit_temperature
 from jev_eval.metrics import Vec, nll
 from jev_eval.progress import Progress
+from jev_eval.orders import in_text_order
 from jev_eval.schema import Item
 
 HEAD_FILE = "readout_head.pt"
@@ -249,7 +250,9 @@ class ReadoutPredictor:
         self.name = f"readout:{name}+T={temperature:.2f}"
 
     def predict(self, item: Item) -> Vec:
-        return apply_temperature(predict_raw(self._model, self._tokenize, item), self.temperature)
+        # In text order the encoder batch is the same for any shuffle of the item, so float
+        # rounding cannot make the result depend on option order.
+        return in_text_order(item, lambda it: apply_temperature(predict_raw(self._model, self._tokenize, it), self.temperature))
 
 
 def fit_readout_temperature(model: Readout, tokenize: Tokenize, val: Sequence[Item]) -> float:
