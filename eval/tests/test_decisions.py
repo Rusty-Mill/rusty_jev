@@ -372,3 +372,18 @@ def test_build_all_never_sends_outcomes_to_the_grader(tmp_path) -> None:
     calls.clear()
     none, _ = build_all([], unique_decision, Cache(tmp_path / "c.jsonl", "v"), 0.34, grader=grader)
     assert none == [] and calls == []
+
+
+def test_extract_cache_misses_when_the_memory_text_changes(tmp_path) -> None:
+    calls: list[str] = []
+
+    def fake(prompt: str) -> str:
+        calls.append(prompt)
+        return unique_decision(prompt)
+
+    build_all([rec(1)], fake, Cache(tmp_path / "c.jsonl", "v"), 0.34)
+    build_all([rec(1)], fake, Cache(tmp_path / "c.jsonl", "v"), 0.34)
+    assert len(calls) == 1
+    edited = {**rec(1), "content": "memory 1: Picked a SQLite table polled by workers over Redis and RQ."}
+    build_all([edited], fake, Cache(tmp_path / "c.jsonl", "v"), 0.34)
+    assert len(calls) == 2

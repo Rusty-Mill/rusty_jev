@@ -7,6 +7,7 @@ so a rerun after a crash or a prompt-independent change costs nothing.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import urllib.error
 import urllib.request
@@ -129,7 +130,8 @@ def chat_json(cfg: ChatConfig) -> Complete:
 
 
 class Cache:
-    """Append-only JSONL of raw replies keyed by (source, record id, prompt version)."""
+    """Append-only JSONL of raw replies keyed by prompt version, source, record id and a digest
+    of the full prompt, so an edited memory or prompt is extracted again, never served stale."""
 
     def __init__(self, path: Path, version: str) -> None:
         self._path = path
@@ -143,7 +145,8 @@ class Cache:
                         self._replies[row["key"]] = row["reply"]
 
     def key(self, candidate: Candidate) -> str:
-        return f"{self._version}:{candidate.source.value}:{candidate.record_id}"
+        digest = hashlib.sha256(prompt_for(candidate).encode()).hexdigest()[:16]
+        return f"{self._version}:{candidate.source.value}:{candidate.record_id}:{digest}"
 
     def get_or_call(self, candidate: Candidate, complete: Complete) -> str:
         """The cached reply, or a fresh one written to the cache before it is returned."""
