@@ -30,20 +30,25 @@ Decision memory:
 >>>
 
 Return one JSON object:
-{{"situation": "...", "question": "...", "chosen": "...", "alternatives": ["...", "..."]}}
+{{"evidence": "...", "situation": "...", "question": "...", "chosen": "...", "alternatives": ["...", "..."]}}
 
 Rules:
+- evidence: a short verbatim quote (copied exactly, at most 25 words; mark skipped words with
+  "...") from the memory that states the option actually taken. `chosen` must paraphrase
+  this quote, not a rejected option.
 - situation: 1-3 sentences stating only the problem or goal, as someone would have put it
   before any solution was proposed. Leave out every requirement, constraint, request, mechanism
   or reason that appears in the memory's rationale: those decided it, so stating them gives the
   answer away. Do not name, describe or hint at any option. No project names, tools or facts that
-  fit one option better than the others.
+  fit one option better than the others. Use only facts the memory states; never invent context.
 - question: what had to be decided, as a neutral question.
 - chosen: the option actually taken, as a short neutral phrase.
 - alternatives: 2-3 other options a competent engineer in this situation would seriously weigh.
   Use the alternatives the memory mentions or implies first ("instead of", "over", "rather than").
   Each must be a real, workable approach: never "do nothing", "abandon it", "keep the status quo"
   or a deliberately bad or overcomplicated plan, and never a rewording of another option.
+  Options must be mutually exclusive: never two parts of one plan, or two things that are both true.
+  Options must differ in approach, not only in a number, version or id.
 - All options, chosen included, must match in style, length (within a few words) and level
   of detail, so that the longest or most specific option is not a giveaway.
 - If the memory has no real choice, or no fair alternatives exist, return
@@ -58,14 +63,18 @@ Preference memory:
 >>>
 
 Return one JSON object:
-{{"situation": "...", "question": "...", "negated": "..."}}
+{{"evidence": "...", "situation": "...", "question": "...", "negated": "..."}}
 
 Rules:
+- evidence: a short verbatim quote (copied exactly, at most 25 words) from the memory that
+  states the preference.
 - situation: 1-3 sentences describing a concrete case where this preference matters.
   It must not state the preference itself.
-- question: a yes/no question about that case whose answer, given the preference, is "yes".
+- question: a yes/no question about what to do in that case, which someone following the
+  preference answers "yes". Ask about an action, not whether the preference exists.
 - negated: the same question with opposite polarity, whose answer is "no".
-- If the memory is not a usable preference, return {{"skip": true, "reason": "..."}}.
+- If the memory is not a usable preference (a fact, a status, a rule later reversed), return
+  {{"skip": true, "reason": "..."}}.
 """
 
 
@@ -85,7 +94,7 @@ class ChatConfig:
 
     base_url: str = "http://localhost:8080/v1"
     model: str = "qwen3.6-35b-a3b"
-    max_tokens: int = 600
+    max_tokens: int = 800
     timeout_s: float = 300.0
 
 

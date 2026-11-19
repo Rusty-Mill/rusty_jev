@@ -80,7 +80,7 @@ leaves the machine. Extraction replies are cached (`extract-cache-v1.jsonl`), so
 
 ```sh
 .venv/bin/jev-build-decisions ~/remind-me-export.jsonl ../data/decisions \
-  --base-url http://localhost:8080/v1 --model qwen3.6-35b-a3b --judge-model qwen3-vl-30b-a3b --progress
+  --base-url http://localhost:8080/v1 --model qwen3.6-35b-a3b --grader-model qwen3.6-35b-a3b --progress
 .venv/bin/jev-review ../data/decisions/test.jsonl ../data/decisions/review.html   # hand-check, then download reviewed.jsonl
 ```
 
@@ -90,6 +90,16 @@ leaves the machine. Extraction replies are cached (`extract-cache-v1.jsonl`), so
   answers it cold with confidence over `--max-judge` (0.9; preference pairs too, outcome items never) (`--judge-model`; keep it distinct from the baselines).
 - Preference memory → a Noul polarity pair (`pair_id`): a question answered yes and its negation.
 - Decision with an `outcome` → Noul "did this decision hold up?" (`done` = yes, `superseded` = no).
+  Off unless `--outcomes`: in the current export nearly all are yes and the state is a raw log.
+- Prompt v5 (after review found ~40% of train unusable) asks for a verbatim quote of the chosen
+  option. A record is dropped when the quote is not a span of the memory, when it affirms an
+  alternative more than the answer or negates the answer, when a preference question reverses
+  the quote's polarity, when options differ only in a number/id or open with the same 4 words,
+  or when a newer record in the same project has the same situation, question and answer.
+- `--grader-model qwen3.6-35b-a3b` scores each record's usability against its memory and keeps
+  the best `--keep-frac` (0.5). On the hand-reviewed items it separates keep from drop with AUC
+  0.77 held out (the cold judge: 0.58); keeping the top half cut drops among kept from 24% to 13%.
+  It does not catch items that need a fix, or duplicates. Scores are cached (`grade-cache.jsonl`).
 - Split per project by time: each project's newest records are test, so test asks about later choices.
 
 Letter scorers (`server`, `llm`) take `--orders all` to average over every option ordering
