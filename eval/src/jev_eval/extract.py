@@ -29,20 +29,13 @@ Decision memory:
 {text}
 >>>
 
-First decide whether the memory records a real choice: someone picked one workable approach
-over others for a reason. Return {{"skip": true, "reason": "..."}} when it does not, including:
-- a fact to recall: a name, number, version, path, id, listing or setting value;
-- a status update, progress note, log, summary or to-do;
-- a suggestion or proposal that nobody adopted, or a choice still open for someone to make;
-- a limit imposed by a platform or tool rather than chosen;
-- a choice between button labels, card options or numbered steps rather than approaches.
-
-Otherwise return one JSON object:
+Return one JSON object:
 {{"evidence": "...", "situation": "...", "question": "...", "chosen": "...", "alternatives": ["...", "..."]}}
 
 Rules:
 - evidence: a short verbatim quote (copied exactly, at most 25 words; mark skipped words with
-  "...") from the memory that states the option actually taken. `chosen` must paraphrase this quote, not a rejected option.
+  "...") from the memory that states the option actually taken. `chosen` must paraphrase
+  this quote, not a rejected option.
 - situation: 1-3 sentences stating only the problem or goal, as someone would have put it
   before any solution was proposed. Leave out every requirement, constraint, request, mechanism
   or reason that appears in the memory's rationale: those decided it, so stating them gives the
@@ -58,7 +51,8 @@ Rules:
   Options must differ in approach, not only in a number, version or id.
 - All options, chosen included, must match in style, length (within a few words) and level
   of detail, so that the longest or most specific option is not a giveaway.
-- If no fair alternatives exist, return {{"skip": true, "reason": "..."}}.
+- If the memory has no real choice, or no fair alternatives exist, return
+  {{"skip": true, "reason": "..."}}.
 """
 
 PREFERENCE_PROMPT = """You turn one recorded preference into a pair of yes/no questions.

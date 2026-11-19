@@ -16,10 +16,11 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import math
 import random
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from jev_eval.schema import Item, Kind
@@ -421,6 +422,22 @@ def dedupe(built: Iterable[Built]) -> tuple[list[Built], list[Built]]:
             continue
         group.append(gist)
     return [b for b in built if id(b) not in dropped], [b for b in built if id(b) in dropped]
+
+
+def select_top(built: Sequence[Built], scores: Sequence[float], keep_frac: float) -> tuple[list[Built], list[Built]]:
+    """Keep the best-scored `keep_frac` of graded records; outcome records are never graded.
+
+    Selection is by rank, not a fixed cutoff, because the grader's scale drifts low.
+    Ties break by input order. Returns kept and dropped, each in input order.
+    """
+    if len(scores) != len(built):
+        raise ValueError("one score per record")
+    graded = {n for n, b in enumerate(built) if b.candidate.source is not Source.OUTCOME}
+    n_keep = math.ceil(keep_frac * len(graded))
+    best = set(sorted(graded, key=lambda n: (-scores[n], n))[:n_keep])
+    kept = [b for n, b in enumerate(built) if n in best or n not in graded]
+    dropped = [b for n, b in enumerate(built) if n in graded and n not in best]
+    return kept, dropped
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:

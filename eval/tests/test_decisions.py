@@ -301,9 +301,9 @@ def test_build_all_tallies_duplicates(tmp_path) -> None:
     assert tally["decision: dropped, duplicate of a newer record"] == 1
 
 
-def test_decision_prompt_names_skip_cases_and_asks_for_a_quote() -> None:
+def test_decision_prompt_asks_for_a_quote() -> None:
     p = prompt_for(d.candidates(rec(1), [])[0])
-    assert "status update" in p and "button labels" in p and "verbatim quote" in p
+    assert "verbatim quote" in p and "mutually exclusive" in p
 
 
 def _pref(n: int, situation: str, question: str, negated: str) -> d.Built:
@@ -326,3 +326,27 @@ def test_dedupe_keeps_opposite_preferences() -> None:
     assert len(kept) == 2 and dropped == []
     same = _pref(3, situation, "Should it cache the report?", "Should it skip caching the report?")
     assert len(d.dedupe([a, same])[1]) == 1
+
+
+def test_select_top_keeps_best_ranked_and_never_grades_outcomes() -> None:
+    ex = d.parse_extraction(d.Source.DECISION, DECISION)
+    built = [d.build(d.candidates(rec(n), [])[0], ex, 0.34) for n in range(4)]
+    built.insert(1, d.build(d.candidates(rec(9, outcome="done"), ["outcome"])[1], None, 0.34))
+    kept, dropped = d.select_top(built, [0.1, 0.0, 0.9, 0.3, 0.2], keep_frac=0.5)
+    assert [b.candidate.record_id for b in kept] == ["r9", "r1", "r2"]
+    assert [b.candidate.record_id for b in dropped] == ["r0", "r3"]
+    with pytest.raises(ValueError):
+        d.select_top(built, [0.5], 0.5)
+
+
+def test_build_all_grades_after_dedupe_and_tallies(tmp_path) -> None:
+    seen: list[str] = []
+
+    def grader(pairs, progress):
+        seen.extend(item.id for _, item in pairs)
+        return [float(item.id.endswith("r2")) for _, item in pairs]
+
+    records = [rec(n) for n in range(4)]
+    built, tally = build_all(records, unique_decision, Cache(tmp_path / "c.jsonl", "v"), 0.34, grader=grader, keep_frac=0.25)
+    assert len(seen) == 4 and [b.candidate.record_id for b in built] == ["r2"]
+    assert tally["decision: dropped, grader ranks it low"] == 3
