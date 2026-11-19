@@ -92,8 +92,37 @@ negative means the first model is better:
 
 Add `--only-ids FILE` (one id per line) to score a subset such as the owner's 49.
 
+## M2b: cleaned validation and retrained readout (2026-11-19)
+
+A second hand-review batch covered all 81 val items and 69 random train items (stratified by
+source). Verdicts: val 42 keep / 12 fix / 27 drop; train 32 / 7 / 30. Only 5 fixes changed the
+answer, so the noise is unusable items, not wrong labels. The merged set (v4) has train 667,
+val 54, and the same 95-item reviewed test set. The readout was retrained with the M2 settings;
+val NLL again peaked at epoch 2 of 6 (T=1.50).
+
+| Predictor | All 95 | Owner's 49 | Drift |
+|---|---|---|---|
+| M2 blend (above) | 0.611 / 0.865 / 0.102 / 0.219 | 0.592 / 0.895 / 0.127 / 0.252 | 0 |
+| M2 readout, blend refitted on v4 val | 0.621 / 0.840 / 0.115 / 0.216 | 0.612 / 0.832 / 0.087 / 0.223 | 0 |
+| M2b readout alone | 0.589 / 1.044 / 0.103 / 0.292 | 0.531 / 1.102 / 0.158 / 0.366 | 0 |
+| **M2b blend: readout^0.675 · 35B-all-orders^0.469** | **0.716 / 0.801** / 0.125 / **0.190** | **0.735 / 0.729** / 0.143 / **0.179** | 0 |
+| M2b blend, a + b = 1 (w = 0.57) | 0.716 / 0.807 / 0.133 / 0.195 | 0.735 / 0.738 / 0.184 / 0.177 | 0 |
+
+Paired NLL bootstrap, M2b blend − M2 blend: −0.064 [−0.150, +0.027] on all 95,
+**−0.166 [−0.295, −0.041]** on the owner's 49. On the owner's items the blend now beats the
+35B alone on accuracy (0.735 vs 0.714).
+
+**Calibration.** The M2b blend is *under*confident on test (mean confidence 0.660, accuracy
+0.716), so softening it (a + b = 1) makes ECE worse. No temperature or weight constraint fitted
+on val reaches 0.08; even a temperature fitted on test (diagnostic only, T = 0.54) stops at 0.087.
+More to the point, the target is not resolvable at this size: bootstrap 95% CIs on all 95 are
+M2b 0.125 [0.109, 0.247] and M2 0.102 [0.090, 0.219], difference +0.023 [−0.068, +0.118]
+(adaptive-bin ECE is biased upward under resampling, so treat these as rough). A point target
+of ECE < 0.08 needs a test set several times larger, or a pre-registered CI-based criterion.
+
 ## Next
 
-Before M3: retrain the readout with more data or stronger regularisation (it peaks at
-epoch 2), and decide whether the deployable System-1 is the readout alone (one forward
-pass, order-free) or the blend (adds k! 35B calls per item).
+The readout still peaks at epoch 2, and about 40% of sampled train items were unusable on
+review, so extraction quality, not label count, is the next data lever. Before M3, decide
+whether the deployable System-1 is the readout alone (one forward pass, order-free) or the
+blend (adds k! 35B calls per item).
