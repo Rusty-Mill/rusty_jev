@@ -69,10 +69,7 @@ def build_all(
     for b in duplicates:
         tally[f"{b.candidate.source.value}: dropped, duplicate of a newer record"] += 1
     if grader is not None:
-        scores = grader([(b.candidate.text, b.items[0]) for b in extracted], progress)
-        extracted, low = d.select_top(extracted, scores, keep_frac)
-        for b in low:
-            tally[f"{b.candidate.source.value}: dropped, grader ranks it low"] += 1
+        extracted = _grade(extracted, grader, keep_frac, tally, progress)
     # Judging runs as its own pass: a server that swaps models (llama-swap) would otherwise
     # reload extractor and judge on every item.
     built: list[d.Built] = []
@@ -83,6 +80,24 @@ def build_all(
         tally[f"{b.candidate.source.value}: kept"] += 1
         built.append(b)
     return built, tally
+
+
+def _grade(
+    built: list[d.Built], grader: Grader, keep_frac: float, tally: Counter[str], progress: Progress | None
+) -> list[d.Built]:
+    """Records the grader ranks in the best `keep_frac`, plus every outcome record, in input order.
+
+    Outcome records never reach the grader: they have no extraction to check.
+    """
+    to_grade = [b for b in built if b.candidate.source is not d.Source.OUTCOME]
+    if not to_grade:
+        return built
+    scores = grader([(b.candidate.text, b.items[0]) for b in to_grade], progress)
+    _, low = d.select_top(to_grade, scores, keep_frac)
+    for b in low:
+        tally[f"{b.candidate.source.value}: dropped, grader ranks it low"] += 1
+    dropped = {id(b) for b in low}
+    return [b for b in built if id(b) not in dropped]
 
 
 def _judged_obvious(built: d.Built, judge: Predictor, max_judge: float) -> bool:
@@ -132,7 +147,7 @@ def _server_grader(base_url: str, model: str | None, out_dir: Path) -> Grader | 
     if model is None:
         return None
     cfg = GraderConfig(base_url=base_url, model=model)
-    cache = GradeCache(out_dir / "grade-cache.jsonl")
+    cache = GradeCache(out_dir / "grade-cache.jsonl", f"{base_url}|{model}|top{cfg.top_logprobs}")
     complete = server_complete(cfg)
     return lambda pairs, progress: cache.score_all(pairs, complete, cfg.workers, progress)
 

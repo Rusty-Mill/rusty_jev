@@ -1,9 +1,10 @@
 import json
+from collections import Counter
 
 import pytest
 
 from jev_eval import decisions as d
-from jev_eval.build_decisions import build_all
+from jev_eval.build_decisions import _grade, build_all
 from jev_eval.extract import Cache, prompt_for
 from jev_eval.schema import Kind
 
@@ -328,12 +329,11 @@ def test_dedupe_keeps_opposite_preferences() -> None:
     assert len(d.dedupe([a, same])[1]) == 1
 
 
-def test_select_top_keeps_best_ranked_and_never_grades_outcomes() -> None:
+def test_select_top_keeps_best_ranked_in_input_order() -> None:
     ex = d.parse_extraction(d.Source.DECISION, DECISION)
     built = [d.build(d.candidates(rec(n), [])[0], ex, 0.34) for n in range(4)]
-    built.insert(1, d.build(d.candidates(rec(9, outcome="done"), ["outcome"])[1], None, 0.34))
-    kept, dropped = d.select_top(built, [0.1, 0.0, 0.9, 0.3, 0.2], keep_frac=0.5)
-    assert [b.candidate.record_id for b in kept] == ["r9", "r1", "r2"]
+    kept, dropped = d.select_top(built, [0.1, 0.9, 0.3, 0.2], keep_frac=0.5)
+    assert [b.candidate.record_id for b in kept] == ["r1", "r2"]
     assert [b.candidate.record_id for b in dropped] == ["r0", "r3"]
     with pytest.raises(ValueError):
         d.select_top(built, [0.5], 0.5)
@@ -350,3 +350,25 @@ def test_build_all_grades_after_dedupe_and_tallies(tmp_path) -> None:
     built, tally = build_all(records, unique_decision, Cache(tmp_path / "c.jsonl", "v"), 0.34, grader=grader, keep_frac=0.25)
     assert len(seen) == 4 and [b.candidate.record_id for b in built] == ["r2"]
     assert tally["decision: dropped, grader ranks it low"] == 3
+
+
+def test_build_all_never_sends_outcomes_to_the_grader(tmp_path) -> None:
+    calls: list[list[str]] = []
+
+    def grader(pairs, progress):
+        calls.append([item.id for _, item in pairs])
+        return [float(item.id.endswith("r2")) for _, item in pairs]
+
+    mixed = [rec(1, outcome="done"), rec(2), rec(3, outcome="superseded")]
+    built, tally = build_all(mixed, unique_decision, Cache(tmp_path / "c.jsonl", "v"), 0.34, grader=grader, keep_frac=0.5)
+    assert calls == [["decision:r1", "decision:r2", "decision:r3"]]
+    assert [i.id for b in built for i in b.items] == ["decision:r1", "outcome:r1", "decision:r2", "outcome:r3"]
+    assert tally["decision: dropped, grader ranks it low"] == 1
+
+    calls.clear()
+    outcomes = [d.build(d.candidates(rec(n, outcome="done"), ["outcome"])[1], None, 0.34) for n in (7, 8)]
+    kept = _grade(outcomes, grader, 0.5, Counter(), None)
+    assert kept == outcomes and calls == []
+    calls.clear()
+    none, _ = build_all([], unique_decision, Cache(tmp_path / "c.jsonl", "v"), 0.34, grader=grader)
+    assert none == [] and calls == []

@@ -45,8 +45,32 @@ def test_cache_scores_once_and_keeps_order(tmp_path) -> None:
         return body(yes=0.9, no=0.1)
 
     other = Item("decision:r2", Kind.CHOICE, "s", "q?", ("a", "b"), (1.0, 0.0))
-    cache = g.GradeCache(tmp_path / "grades.jsonl")
+    cache = g.GradeCache(tmp_path / "grades.jsonl", "model-a")
     assert cache.score_all([("m", ITEM), ("m", other)], complete, workers=2) == pytest.approx([0.9, 0.9])
     assert len(calls) == 4
-    again = g.GradeCache(tmp_path / "grades.jsonl").score_all([("m", other), ("m", ITEM)], complete)
+    again = g.GradeCache(tmp_path / "grades.jsonl", "model-a").score_all([("m", other), ("m", ITEM)], complete)
     assert again == pytest.approx([0.9, 0.9]) and len(calls) == 4
+
+
+def test_cache_rescores_when_any_input_or_the_grader_changes(tmp_path) -> None:
+    replies = iter([body(yes=p, no=1 - p) for p in (0.9, 0.9, 0.2, 0.2, 0.4, 0.4, 0.6, 0.6, 0.3, 0.3)])
+
+    def complete(prompt: str) -> dict:
+        return next(replies)
+
+    path = tmp_path / "grades.jsonl"
+    relabelled = Item(ITEM.id, ITEM.kind, ITEM.state, ITEM.question, ITEM.options, (1.0, 0.0))
+    reworded = Item(ITEM.id, ITEM.kind, "Need a durable job queue.", ITEM.question, ITEM.options, ITEM.target)
+    assert g.GradeCache(path, "a").score_all([("m", ITEM)], complete) == pytest.approx([0.9])
+    assert g.GradeCache(path, "a").score_all([("m2", ITEM)], complete) == pytest.approx([0.2])  # new memory text
+    assert g.GradeCache(path, "a").score_all([("m", relabelled)], complete) == pytest.approx([0.4])  # new label
+    assert g.GradeCache(path, "a").score_all([("m", reworded)], complete) == pytest.approx([0.6])  # new item text
+    assert g.GradeCache(path, "b").score_all([("m", ITEM)], complete) == pytest.approx([0.3])  # new grader
+    assert g.GradeCache(path, "a").score_all([("m", ITEM)], complete) == pytest.approx([0.9])  # identical: cached
+
+
+def test_legacy_keys_never_match(tmp_path) -> None:
+    path = tmp_path / "grades.jsonl"
+    path.write_text('{"key": "g1:decision:r1", "score": 0.99}\n', encoding="utf-8")
+    score = g.GradeCache(path, "a").score_all([("m", ITEM)], lambda p: body(yes=0.1, no=0.9))
+    assert score == pytest.approx([0.1])

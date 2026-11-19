@@ -425,18 +425,17 @@ def dedupe(built: Iterable[Built]) -> tuple[list[Built], list[Built]]:
 
 
 def select_top(built: Sequence[Built], scores: Sequence[float], keep_frac: float) -> tuple[list[Built], list[Built]]:
-    """Keep the best-scored `keep_frac` of graded records; outcome records are never graded.
+    """Keep the best-scored `keep_frac` of graded records (rounded up).
 
     Selection is by rank, not a fixed cutoff, because the grader's scale drifts low.
     Ties break by input order. Returns kept and dropped, each in input order.
     """
     if len(scores) != len(built):
         raise ValueError("one score per record")
-    graded = {n for n, b in enumerate(built) if b.candidate.source is not Source.OUTCOME}
-    n_keep = math.ceil(keep_frac * len(graded))
-    best = set(sorted(graded, key=lambda n: (-scores[n], n))[:n_keep])
-    kept = [b for n, b in enumerate(built) if n in best or n not in graded]
-    dropped = [b for n, b in enumerate(built) if n in graded and n not in best]
+    n_keep = math.ceil(keep_frac * len(built))
+    best = set(sorted(range(len(built)), key=lambda n: (-scores[n], n))[:n_keep])
+    kept = [b for n, b in enumerate(built) if n in best]
+    dropped = [b for n, b in enumerate(built) if n not in best]
     return kept, dropped
 
 

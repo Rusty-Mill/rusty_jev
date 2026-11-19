@@ -9,6 +9,7 @@ Standard library only; scores are cached per item, so reruns are free.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Callable, Sequence
@@ -22,7 +23,7 @@ from jev_eval.progress import Progress, track
 from jev_eval.schema import Item
 from jev_eval.server import parse_top_logprobs
 
-GRADER_VERSION = "g1"
+GRADER_VERSION = "g2"
 MAX_MEMORY_CHARS = 3000
 
 CRITERIA = """A usable item must meet ALL of these:
@@ -139,12 +140,25 @@ def server_complete(cfg: GraderConfig) -> Complete:
     return complete
 
 
-class GradeCache:
-    """Append-only JSONL of scores keyed by (grader version, item id)."""
+def score_key(grader_id: str, memory: str, item: Item) -> str:
+    """Cache key: a digest of the grader's identity and every prompt it would send.
 
-    def __init__(self, path: Path, version: str = GRADER_VERSION) -> None:
+    The prompts hold the memory and the full rendered item, so any change to the source text,
+    the extracted item, its label, the prompts or the grader model gives a new key.
+    """
+    h = hashlib.sha256(f"{GRADER_VERSION}\0{grader_id}".encode())
+    for prompt in PROMPTS:
+        h.update(b"\0" + prompt(memory, item).encode())
+    return h.hexdigest()
+
+
+class GradeCache:
+    """Append-only JSONL of scores keyed by `score_key`, so a reused output directory never
+    serves a score for a different input or grader (keys from older formats never match)."""
+
+    def __init__(self, path: Path, grader_id: str) -> None:
         self._path = path
-        self._version = version
+        self._grader_id = grader_id
         self._scores: dict[str, float] = {}
         if path.exists():
             with path.open(encoding="utf-8") as f:
@@ -153,8 +167,8 @@ class GradeCache:
                         row = json.loads(line)
                         self._scores[row["key"]] = float(row["score"])
 
-    def _key(self, item: Item) -> str:
-        return f"{self._version}:{item.id}"
+    def _key(self, memory: str, item: Item) -> str:
+        return score_key(self._grader_id, memory, item)
 
     def score_all(
         self,
@@ -167,13 +181,14 @@ class GradeCache:
 
         Each fresh score is appended to the cache as it arrives, so a crash loses nothing.
         """
-        todo = [(m, i) for m, i in pairs if self._key(i) not in self._scores]
+        keys = [self._key(m, i) for m, i in pairs]
+        todo = [(k, m, i) for k, (m, i) in zip(keys, pairs) if k not in self._scores]
         if todo:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with ThreadPoolExecutor(max(workers, 1)) as pool, self._path.open("a", encoding="utf-8") as f:
-                fresh = pool.map(lambda p: grade(p[0], p[1], complete), todo)
-                for (_, item), score in zip(todo, track(fresh, len(todo), "grade", progress)):
-                    f.write(json.dumps({"key": self._key(item), "score": score}) + "\n")
+                fresh = pool.map(lambda t: grade(t[1], t[2], complete), todo)
+                for (key, _, item), score in zip(todo, track(fresh, len(todo), "grade", progress)):
+                    f.write(json.dumps({"key": key, "id": item.id, "score": score}) + "\n")
                     f.flush()
-                    self._scores[self._key(item)] = score
-        return [self._scores[self._key(i)] for _, i in pairs]
+                    self._scores[key] = score
+        return [self._scores[k] for k in keys]
