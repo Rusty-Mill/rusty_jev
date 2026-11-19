@@ -218,10 +218,50 @@ def test_build_rejects_evidence_that_backs_an_alternative() -> None:
         d.build(c, d.parse_extraction(d.Source.DECISION, swapped), max_leak=0.34)
 
 
-def test_grounding_tolerates_small_quote_drift() -> None:
-    assert d.grounding("the SQLite table, polled by the workers", MEMORY) == 1.0
-    assert d.grounding("Kafka streams everywhere", MEMORY) == 0.0
-    assert d.grounding("", MEMORY) == 0.0
+def test_evidence_must_be_a_span_of_the_memory() -> None:
+    assert d.is_span("“SQLite  table polled by workers.”", MEMORY)  # case, spacing, quotes
+    assert d.is_span("Picked a SQLite table ... over Redis", MEMORY)  # elision, parts in order
+    assert not d.is_span("over Redis ... Picked a SQLite table", MEMORY)  # parts out of order
+    assert not d.is_span("the SQLite table, polled by the workers", MEMORY)  # paraphrase
+    assert not d.is_span("SQLite", MEMORY)  # too short to mean anything
+
+
+def test_invented_quote_cannot_reverse_a_choice() -> None:
+    c = d.candidates(rec(1), [])[0]
+    reversed_ = json.dumps({**json.loads(DECISION), "evidence": "Picked Redis over a SQLite table",
+                            "chosen": "Redis with RQ", "alternatives": ["SQLite table polled by workers", "RabbitMQ"]})
+    with pytest.raises(ValueError, match="evidence not found"):
+        d.build(c, d.parse_extraction(d.Source.DECISION, reversed_), max_leak=0.34)
+
+
+def test_negated_quote_does_not_back_the_option_it_rejects() -> None:
+    options = ("Redis with RQ", "SQLite table polled by workers")
+    assert d.support("We chose not to use Redis", options, 0) == -1.0
+    assert d.support("Picked a SQLite table polled by workers over Redis", options, 1) > 0
+    assert d.support("Picked a SQLite table polled by workers over Redis", options, 0) < 0
+    assert d.support("SQLite table instead of Redis", options, 0) < 0
+    assert d.support("we don't want Redis", options, 0) == -1.0
+
+
+def test_build_rejects_a_choice_its_own_quote_negates() -> None:
+    memory = "We chose not to use Redis; a SQLite table polled by workers is enough."
+    c = d.Candidate("r1", d.Source.DECISION, "p", "2026-11-01", memory)
+    flipped = json.dumps({**json.loads(DECISION), "evidence": "We chose not to use Redis",
+                          "chosen": "Redis with RQ", "alternatives": ["SQLite table polled by workers", "RabbitMQ"]})
+    with pytest.raises(ValueError, match="backs an alternative"):
+        d.build(c, d.parse_extraction(d.Source.DECISION, flipped), max_leak=0.34)
+
+
+def test_build_rejects_a_reversed_preference() -> None:
+    memory = "Never add requests to small helpers; the standard library is enough."
+    c = d.Candidate("r2", d.Source.PREFERENCE, "p", "2026-11-01", memory)
+    flipped = json.dumps({"evidence": "Never add requests to small helpers", "situation": "A helper needs HTTP.",
+                          "question": "Should it add requests?", "negated": "Should it skip requests?"})
+    with pytest.raises(ValueError, match="reverses"):
+        d.build(c, d.parse_extraction(d.Source.PREFERENCE, flipped), 0.34)
+    right = json.dumps({**json.loads(flipped), "question": "Should it avoid adding requests?",
+                        "negated": "Should it add requests?"})
+    assert d.build(c, d.parse_extraction(d.Source.PREFERENCE, right), 0.34) is not None
 
 
 @pytest.mark.parametrize("options", [
@@ -264,3 +304,25 @@ def test_build_all_tallies_duplicates(tmp_path) -> None:
 def test_decision_prompt_names_skip_cases_and_asks_for_a_quote() -> None:
     p = prompt_for(d.candidates(rec(1), [])[0])
     assert "status update" in p and "button labels" in p and "verbatim quote" in p
+
+
+def _pref(n: int, situation: str, question: str, negated: str) -> d.Built:
+    c = d.Candidate(f"r{n}", d.Source.PREFERENCE, "p", f"2026-11-{n:02d}", "m")
+    return d.build(c, d.Extraction(situation=situation, question=question, negated=negated), 0.34)
+
+
+def test_dedupe_keeps_one_question_asked_in_different_contexts() -> None:
+    a = _pref(1, "A one-off script fetches a single page.", "Should it use the standard library?", "Should it add requests?")
+    b = _pref(2, "A long-running crawler handles retries, sessions and cookies.", "Should it use the standard library?", "Should it add requests?")
+    kept, dropped = d.dedupe([a, b])
+    assert len(kept) == 2 and dropped == []
+
+
+def test_dedupe_keeps_opposite_preferences() -> None:
+    situation = "A service computes the same report for every request."
+    a = _pref(1, situation, "Should it cache the report?", "Should it skip caching the report?")
+    b = _pref(2, situation, "Should it never cache the report?", "Should it cache the report?")
+    kept, dropped = d.dedupe([a, b])
+    assert len(kept) == 2 and dropped == []
+    same = _pref(3, situation, "Should it cache the report?", "Should it skip caching the report?")
+    assert len(d.dedupe([a, same])[1]) == 1

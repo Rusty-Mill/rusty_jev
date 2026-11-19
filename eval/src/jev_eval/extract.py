@@ -41,8 +41,8 @@ Otherwise return one JSON object:
 {{"evidence": "...", "situation": "...", "question": "...", "chosen": "...", "alternatives": ["...", "..."]}}
 
 Rules:
-- evidence: a short verbatim quote (copied exactly, at most 25 words) from the memory that
-  states the option actually taken. `chosen` must paraphrase this quote, not a rejected option.
+- evidence: a short verbatim quote (copied exactly, at most 25 words; mark skipped words with
+  "...") from the memory that states the option actually taken. `chosen` must paraphrase this quote, not a rejected option.
 - situation: 1-3 sentences stating only the problem or goal, as someone would have put it
   before any solution was proposed. Leave out every requirement, constraint, request, mechanism
   or reason that appears in the memory's rationale: those decided it, so stating them gives the

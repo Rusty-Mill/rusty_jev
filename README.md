@@ -93,9 +93,11 @@ leaves the machine. Extraction replies are cached (`extract-cache-v1.jsonl`), so
   Off unless `--outcomes`: in the current export nearly all are yes and the state is a raw log.
 - Prompt v4 (after review found ~40% of train unusable) makes the extractor skip non-decisions
   (recall, status, logs, unadopted suggestions, platform limits, button labels) and quote the
-  memory. A record is dropped when the quote is not in the memory or echoes an alternative
-  more than the answer, when options differ only in a number/id or open with the same 4 words,
-  or when a newer record in the same project asks the same question.
+  memory. A record is dropped when the quote is not a verbatim span of the memory, when it
+  affirms an alternative more than the answer or negates the answer ("not", "over", "instead
+  of"), when a preference question reverses the quote's polarity, when options differ only in a
+  number/id or open with the same 4 words, or when a newer record in the same project has the
+  same situation, question and answer (polarity kept).
 - Split per project by time: each project's newest records are test, so test asks about later choices.
 
 Letter scorers (`server`, `llm`) take `--orders all` to average over every option ordering

@@ -28,8 +28,10 @@ YES_NO = ("yes", "no")
 OUTCOME_QUESTION = "Did this decision hold up?"
 MIN_ALTERNATIVES = 1
 MAX_OPTIONS = 5
-MIN_GROUNDING = 0.8
-"""Share of the evidence quote's content words that must appear in the memory."""
+MIN_EVIDENCE_WORDS = 3
+"""Shortest evidence quote accepted: a word or two matches almost any memory."""
+NEGATORS = frozenset({"not", "no", "never", "without", "over", "against", "avoid", "skip"})
+"""Words that negate the rest of their clause ("instead of" and "rather than" become "not")."""
 MAX_SHARED_PREFIX = 4
 """Two options that open with this many identical words differ only in a detail."""
 DUPLICATE_OVERLAP = 0.7
@@ -205,6 +207,34 @@ def _dedupe(options: Iterable[str]) -> list[str]:
     return kept
 
 
+_CLAUSE = re.compile(r"[,;:!?()]|\.(?:\s|$)|\bbut\b")
+_TOKEN = re.compile(r"[a-z0-9_+#.-]+")
+
+
+def normalize(text: str) -> str:
+    """Casefolded text with typographic quotes, dashes, contractions and whitespace unified."""
+    text = text.casefold()
+    for a, b in (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'), ("\u2013", "-"), ("\u2014", "-")):
+        text = text.replace(a, b)
+    text = re.sub(r"n't\b", " not", text)
+    return " ".join(text.split())
+
+
+def polar_words(text: str) -> tuple[set[str], set[str]]:
+    """(affirmed, negated) content words. A word after a negator in the same clause is negated."""
+    text = re.sub(r"\binstead of\b|\brather than\b", " not ", normalize(text))
+    affirmed: set[str] = set()
+    negated: set[str] = set()
+    for clause in _CLAUSE.split(text):
+        negating = False
+        for token in (t.strip(".-") for t in _TOKEN.findall(clause)):
+            if token in NEGATORS:
+                negating = True
+            elif token not in STOPWORDS and len(token) > 2:
+                (negated if negating else affirmed).add(token)
+    return affirmed, negated
+
+
 def words(text: str) -> set[str]:
     """Content words, lowercased, for overlap checks."""
     tokens = (w.strip(".-") for w in re.findall(r"[a-z0-9_+#.-]+", text.lower()))
@@ -228,10 +258,50 @@ def leak(situation: str, options: tuple[str, ...], answer: int) -> float:
     return share(answer) - best_other
 
 
-def grounding(evidence: str, memory: str) -> float:
-    """Share of the evidence quote's content words found in the memory: low means invented."""
-    quoted = words(evidence)
-    return len(quoted & words(memory)) / len(quoted) if quoted else 0.0
+def is_span(evidence: str, memory: str) -> bool:
+    """True when the quote is copied from the memory: each part between "..." elisions appears
+    verbatim (up to case, whitespace and typography), in order. Paraphrase fails, so an
+    invented quote cannot flip polarity and still pass.
+    """
+    quote = normalize(evidence).strip(" \"'")
+    parts = [p.strip(" .,;:") for p in re.split(r"\.\.\.|\u2026", quote)]
+    parts = [p for p in parts if p]
+    if sum(len(p.split()) for p in parts) < MIN_EVIDENCE_WORDS:
+        return False
+    text, at = normalize(memory), 0
+    for part in parts:
+        found = text.find(part, at)
+        if found < 0:
+            return False
+        at = found + len(part)
+    return True
+
+
+def support(evidence: str, options: tuple[str, ...], answer: int) -> float:
+    """How much more the quote affirms the answer than the best alternative, in [-1, 1].
+
+    Like `leak`, but only words the quote affirms count, and an answer whose distinctive
+    words the quote only negates ("chose not to use Redis") scores -1.
+    """
+    affirmed, negated = polar_words(evidence)
+    vocab = [words(o) for o in options]
+
+    def own(i: int) -> set[str]:
+        return vocab[i] - set().union(*(v for j, v in enumerate(vocab) if j != i))
+
+    def share(i: int) -> float:
+        return len(own(i) & affirmed) / len(own(i)) if own(i) else 0.0
+
+    if own(answer) & negated and not own(answer) & affirmed:
+        return -1.0
+    return share(answer) - max(share(i) for i in range(len(options)) if i != answer)
+
+
+def flips_polarity(evidence: str, question: str) -> bool:
+    """True when the question affirms a word the quote negates, or negates one it affirms."""
+    e_aff, e_neg = polar_words(evidence)
+    q_aff, q_neg = polar_words(question)
+    return bool(q_aff & e_neg or q_neg & e_aff)
 
 
 def skeleton(option: str) -> str:
@@ -255,15 +325,18 @@ def too_close(options: tuple[str, ...]) -> bool:
 
 
 def check_grounded(candidate: Candidate, extraction: Extraction) -> None:
-    """Raise when the extractor's evidence is not in the memory or backs another option.
+    """Raise when the evidence is not a span of the memory or does not back the answer.
 
-    Catches invented quotes and marked distractors: the quote must come from the memory, and
-    must not echo an alternative more than the chosen option (`leak` with the quote as text).
+    The quote must be copied from the memory (`is_span`). For a decision it must affirm the
+    chosen option at least as much as any alternative (`support`); for a preference the
+    yes-question must not reverse the quote's polarity (`flips_polarity`).
     """
-    if grounding(extraction.evidence, candidate.text) < MIN_GROUNDING:
+    if not is_span(extraction.evidence, candidate.text):
         raise ValueError("evidence not found in the memory")
-    if extraction.options and leak(extraction.evidence, extraction.options, 0) < 0:
+    if extraction.options and support(extraction.evidence, extraction.options, 0) < 0:
         raise ValueError("evidence backs an alternative, not the answer")
+    if candidate.source is Source.PREFERENCE and flips_polarity(extraction.evidence, extraction.question):
+        raise ValueError("question reverses the preference")
 
 
 def length_ratio(options: tuple[str, ...], answer: int) -> float:
@@ -317,16 +390,21 @@ def shuffle_order(key: str, k: int) -> tuple[int, ...]:
 
 
 def _gist(built: Built) -> set[str]:
-    """Content words of a record's first question and its answer."""
+    """Polarity-marked content words of a record's first item: situation, question and answer.
+
+    Negated words carry a "not:" prefix, so opposite preferences never look alike, and the
+    situation is included, so one question asked in different contexts stays distinct.
+    """
     item = built.items[0]
-    return words(f"{item.question} {item.options[item.label]}")
+    affirmed, negated = polar_words(f"{item.state}. {item.question}. {item.options[item.label]}")
+    return affirmed | {f"not:{w}" for w in negated}
 
 
 def dedupe(built: Iterable[Built]) -> tuple[list[Built], list[Built]]:
     """Drop records that ask what a newer record of the same project and source already asks.
 
-    Two records are the same question when their question-plus-answer words overlap above
-    `DUPLICATE_OVERLAP`. Outcome items are kept: their question is shared by design.
+    Two records are the same question when their polarity-marked situation, question and
+    answer words (`_gist`) overlap above `DUPLICATE_OVERLAP`. Outcome items are kept: their question is shared by design.
     Returns the kept and the dropped records, each in input order.
     """
     built = list(built)
