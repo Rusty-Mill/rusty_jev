@@ -9,14 +9,22 @@ from jev_eval.schema import Kind
 
 
 def rec(n: int, mtype: str = "decision", project: str = "p", day: int = 1, **extra: object) -> dict:
-    return {"id": f"r{n}", "memory_type": mtype, "content": f"memory {n}", "project": project,
+    return {"id": f"r{n}", "memory_type": mtype, "content": f"memory {n}: {MEMORY}", "project": project,
             "created_at": f"2026-11-{day:02d}T00:00:00Z", **extra}
 
 
-DECISION = json.dumps({"situation": "Need a queue for background jobs on one small box.",
+MEMORY = "Picked a SQLite table polled by workers over Redis. Prefer the standard library for HTTP."
+DECISION = json.dumps({"evidence": "SQLite table polled by workers", "situation": "Need a queue for background jobs on one small box.",
                        "question": "Which job queue?", "chosen": "SQLite table polled by workers",
                        "alternatives": ["Redis with RQ", "RabbitMQ"]})
-PREFERENCE = json.dumps({"situation": "A new helper needs an HTTP client.",
+def unique_decision(prompt: str) -> str:
+    """DECISION with a question unique to the prompt's record, so dedupe keeps every record."""
+    n = prompt.split("memory ")[1].split(":")[0]
+    tag = " ".join(f"topic{n}{c}" for c in "abcdef")
+    return json.dumps({**json.loads(DECISION), "question": f"Which job queue for {tag}?"})
+
+
+PREFERENCE = json.dumps({"evidence": "Prefer the standard library for HTTP", "situation": "A new helper needs an HTTP client.",
                          "question": "Should it use the standard library?", "negated": "Should it add requests?"})
 
 
@@ -51,7 +59,7 @@ def test_parse_extraction_validates() -> None:
     with pytest.raises(ValueError, match="not JSON"):
         d.parse_extraction(d.Source.DECISION, "nope")
     with pytest.raises(ValueError, match="missing negated"):
-        d.parse_extraction(d.Source.PREFERENCE, json.dumps({"situation": "s", "question": "q"}))
+        d.parse_extraction(d.Source.PREFERENCE, json.dumps({"evidence": "e", "situation": "s", "question": "q"}))
 
 
 def test_leak_flags_situations_that_name_the_answer() -> None:
@@ -129,8 +137,8 @@ def test_length_cue_drops_an_answer_much_longer_than_every_alternative() -> None
 
 def test_sample_takes_a_seeded_subset(tmp_path) -> None:
     records = [rec(n) for n in range(20)]
-    built, _ = build_all(records, lambda p: DECISION, Cache(tmp_path / "c.jsonl", "v"), 0.34, sample=5, seed=1)
-    again, _ = build_all(records, lambda p: DECISION, Cache(tmp_path / "c2.jsonl", "v"), 0.34, sample=5, seed=1)
+    built, _ = build_all(records, unique_decision, Cache(tmp_path / "c.jsonl", "v"), 0.34, sample=5, seed=1)
+    again, _ = build_all(records, unique_decision, Cache(tmp_path / "c2.jsonl", "v"), 0.34, sample=5, seed=1)
     assert len(built) == 5 and [b.candidate.record_id for b in built] == [b.candidate.record_id for b in again]
 
 
@@ -141,7 +149,7 @@ def test_decision_prompt_forbids_strawmen_and_length_cues() -> None:
 
 def test_preference_pair_needs_two_different_questions() -> None:
     with pytest.raises(ValueError, match="identical"):
-        d.parse_extraction(d.Source.PREFERENCE, json.dumps({"situation": "s", "question": "Q?", "negated": "q?"}))
+        d.parse_extraction(d.Source.PREFERENCE, json.dumps({"evidence": "e", "situation": "s", "question": "Q?", "negated": "q?"}))
 
 
 class Oracle:
@@ -184,7 +192,75 @@ def test_all_extraction_happens_before_any_judging(tmp_path) -> None:
 
     def fake(prompt: str) -> str:
         log.append("extract")
-        return DECISION
+        return unique_decision(prompt)
 
     build_all([rec(n) for n in range(3)], fake, Cache(tmp_path / "c.jsonl", "v"), 0.34, judge=Logging(0.5))
     assert log == ["extract"] * 3 + ["judge"] * 3
+
+
+def test_parse_extraction_needs_evidence() -> None:
+    no_quote = {k: v for k, v in json.loads(DECISION).items() if k != "evidence"}
+    with pytest.raises(ValueError, match="missing evidence"):
+        d.parse_extraction(d.Source.DECISION, json.dumps(no_quote))
+
+
+def test_build_rejects_invented_evidence() -> None:
+    c = d.candidates(rec(1), [])[0]
+    invented = json.dumps({**json.loads(DECISION), "evidence": "We moved every job onto Kafka streams"})
+    with pytest.raises(ValueError, match="evidence not found"):
+        d.build(c, d.parse_extraction(d.Source.DECISION, invented), max_leak=0.34)
+
+
+def test_build_rejects_evidence_that_backs_an_alternative() -> None:
+    c = d.candidates(rec(1), [])[0]
+    swapped = json.dumps({**json.loads(DECISION), "chosen": "Redis with RQ", "alternatives": ["SQLite table polled by workers", "RabbitMQ"]})
+    with pytest.raises(ValueError, match="backs an alternative"):
+        d.build(c, d.parse_extraction(d.Source.DECISION, swapped), max_leak=0.34)
+
+
+def test_grounding_tolerates_small_quote_drift() -> None:
+    assert d.grounding("the SQLite table, polled by the workers", MEMORY) == 1.0
+    assert d.grounding("Kafka streams everywhere", MEMORY) == 0.0
+    assert d.grounding("", MEMORY) == 0.0
+
+
+@pytest.mark.parametrize("options", [
+    ("Batch size 4", "Batch size 8"),
+    ("Pin v1.2.3", "Pin v1.3.0"),
+    ("Run the nightly job on the ai box", "Run the nightly job on the remindme box"),
+])
+def test_too_close_flags_detail_only_options(options) -> None:
+    assert d.too_close(options)
+
+
+def test_too_close_passes_distinct_approaches() -> None:
+    assert not d.too_close(("SQLite table polled by workers", "Redis with RQ", "RabbitMQ"))
+    assert not d.too_close(("Use SQLite for storage", "Use Postgres for storage"))
+
+
+def test_build_rejects_detail_only_options() -> None:
+    c = d.candidates(rec(1), [])[0]
+    close = json.dumps({**json.loads(DECISION), "alternatives": ["SQLite table polled by 4 workers"],
+                        "chosen": "SQLite table polled by workers"})
+    with pytest.raises(ValueError, match="detail"):
+        d.build(c, d.parse_extraction(d.Source.DECISION, close), max_leak=0.34)
+
+
+def test_dedupe_keeps_the_newest_of_same_question_per_project() -> None:
+    ex = d.parse_extraction(d.Source.DECISION, DECISION)
+    old, new, other = (d.candidates(rec(n, day=day, project=p), [])[0] for n, day, p in ((1, 1, "p"), (2, 5, "p"), (3, 1, "q")))
+    built = [d.build(c, ex, 0.34) for c in (old, new, other)]
+    kept, dropped = d.dedupe(built)
+    assert [b.candidate.record_id for b in kept] == ["r2", "r3"]
+    assert [b.candidate.record_id for b in dropped] == ["r1"]
+
+
+def test_build_all_tallies_duplicates(tmp_path) -> None:
+    built, tally = build_all([rec(1, day=1), rec(2, day=2)], lambda p: DECISION, Cache(tmp_path / "c.jsonl", "v"), 0.34)
+    assert [b.candidate.record_id for b in built] == ["r2"]
+    assert tally["decision: dropped, duplicate of a newer record"] == 1
+
+
+def test_decision_prompt_names_skip_cases_and_asks_for_a_quote() -> None:
+    p = prompt_for(d.candidates(rec(1), [])[0])
+    assert "status update" in p and "button labels" in p and "verbatim quote" in p

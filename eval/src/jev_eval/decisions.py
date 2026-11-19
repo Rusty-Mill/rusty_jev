@@ -28,6 +28,12 @@ YES_NO = ("yes", "no")
 OUTCOME_QUESTION = "Did this decision hold up?"
 MIN_ALTERNATIVES = 1
 MAX_OPTIONS = 5
+MIN_GROUNDING = 0.8
+"""Share of the evidence quote's content words that must appear in the memory."""
+MAX_SHARED_PREFIX = 4
+"""Two options that open with this many identical words differ only in a detail."""
+DUPLICATE_OVERLAP = 0.7
+"""Word overlap (Jaccard) of question plus answer above which two records ask the same thing."""
 STOPWORDS = frozenset(
     "a an and are as at be but by for from has have in is it its of on or that the this to "
     "use using was we were will with not no yes do does should would could".split()
@@ -60,12 +66,14 @@ class Extraction:
 
     Decision: `question`, `options` (taken path first) and `situation`.
     Preference: `question` (answered yes), `negated` (answered no) and `situation`.
+    Both: `evidence`, the extractor's verbatim quote of what was chosen or preferred.
     """
 
     situation: str
     question: str
     options: tuple[str, ...] = ()
     negated: str = ""
+    evidence: str = ""
 
 
 @dataclass(frozen=True)
@@ -163,11 +171,12 @@ def parse_extraction(source: Source, raw: str) -> Extraction:
         raise ValueError(f"extractor skipped: {data.get('reason', 'no reason')}")
     situation = _text(data, "situation")
     question = _text(data, "question")
+    evidence = _text(data, "evidence")
     if source is Source.PREFERENCE:
         negated = _text(data, "negated")
         if negated.casefold() == question.casefold():
             raise ValueError("negated question is identical to the question")
-        return Extraction(situation=situation, question=question, negated=negated)
+        return Extraction(situation=situation, question=question, negated=negated, evidence=evidence)
     chosen = _text(data, "chosen")
     alternatives = data.get("alternatives")
     if not isinstance(alternatives, list) or not all(isinstance(a, str) for a in alternatives):
@@ -175,7 +184,7 @@ def parse_extraction(source: Source, raw: str) -> Extraction:
     options = _dedupe([chosen, *(a.strip() for a in alternatives if a.strip())])
     if len(options) < 1 + MIN_ALTERNATIVES:
         raise ValueError("needs at least one distinct alternative")
-    return Extraction(situation=situation, question=question, options=tuple(options[:MAX_OPTIONS]))
+    return Extraction(situation=situation, question=question, options=tuple(options[:MAX_OPTIONS]), evidence=evidence)
 
 
 def _text(data: Mapping[str, object], key: str) -> str:
@@ -219,6 +228,44 @@ def leak(situation: str, options: tuple[str, ...], answer: int) -> float:
     return share(answer) - best_other
 
 
+def grounding(evidence: str, memory: str) -> float:
+    """Share of the evidence quote's content words found in the memory: low means invented."""
+    quoted = words(evidence)
+    return len(quoted & words(memory)) / len(quoted) if quoted else 0.0
+
+
+def skeleton(option: str) -> str:
+    """An option with every number, version and id masked, so detail-only variants collide."""
+    return re.sub(r"\S*\d\S*", "#", option.casefold()).strip()
+
+
+def too_close(options: tuple[str, ...]) -> bool:
+    """True when two options differ only in numbers or ids, or open with the same words."""
+    if len({skeleton(o) for o in options}) < len(options):
+        return True
+    split = [o.casefold().split() for o in options]
+    for i, a in enumerate(split):
+        for b in split[i + 1 :]:
+            n = 0
+            while n < min(len(a), len(b)) and a[n] == b[n]:
+                n += 1
+            if n >= MAX_SHARED_PREFIX:
+                return True
+    return False
+
+
+def check_grounded(candidate: Candidate, extraction: Extraction) -> None:
+    """Raise when the extractor's evidence is not in the memory or backs another option.
+
+    Catches invented quotes and marked distractors: the quote must come from the memory, and
+    must not echo an alternative more than the chosen option (`leak` with the quote as text).
+    """
+    if grounding(extraction.evidence, candidate.text) < MIN_GROUNDING:
+        raise ValueError("evidence not found in the memory")
+    if extraction.options and leak(extraction.evidence, extraction.options, 0) < 0:
+        raise ValueError("evidence backs an alternative, not the answer")
+
+
 def length_ratio(options: tuple[str, ...], answer: int) -> float:
     """Answer length in words over the longest alternative's: a cue when well above 1."""
     longest_other = max(len(o.split()) for i, o in enumerate(options) if i != answer)
@@ -243,6 +290,8 @@ def build(
         return Built(candidate, (item,))
     if extraction is None:
         raise ValueError(f"{cid}: {candidate.source.value} needs an extraction")
+    if extraction.evidence:
+        check_grounded(candidate, extraction)
     if candidate.source is Source.PREFERENCE:
         yes = Item(f"{cid}:pos", Kind.NOUL, extraction.situation, extraction.question, YES_NO, (1.0, 0.0), cid)
         no = Item(f"{cid}:neg", Kind.NOUL, extraction.situation, extraction.negated, YES_NO, (0.0, 1.0), cid)
@@ -251,6 +300,8 @@ def build(
         return None
     if length_ratio(extraction.options, 0) > max_length_ratio:
         return None
+    if too_close(extraction.options):
+        raise ValueError("options differ only in a detail")
     k = len(extraction.options)
     target = tuple(1.0 if i == 0 else 0.0 for i in range(k))
     item = Item(cid, Kind.CHOICE, extraction.situation, extraction.question, extraction.options, target)
@@ -263,6 +314,39 @@ def shuffle_order(key: str, k: int) -> tuple[int, ...]:
     order = list(range(k))
     random.Random(seed).shuffle(order)
     return tuple(order)
+
+
+def _gist(built: Built) -> set[str]:
+    """Content words of a record's first question and its answer."""
+    item = built.items[0]
+    return words(f"{item.question} {item.options[item.label]}")
+
+
+def dedupe(built: Iterable[Built]) -> tuple[list[Built], list[Built]]:
+    """Drop records that ask what a newer record of the same project and source already asks.
+
+    Two records are the same question when their question-plus-answer words overlap above
+    `DUPLICATE_OVERLAP`. Outcome items are kept: their question is shared by design.
+    Returns the kept and the dropped records, each in input order.
+    """
+    built = list(built)
+    ordered = sorted(built, key=lambda b: b.candidate.created_at, reverse=True)
+    seen: dict[tuple[str, Source], list[set[str]]] = defaultdict(list)
+    dropped: set[int] = set()
+    for b in ordered:
+        if b.candidate.source is Source.OUTCOME or not b.items:
+            continue
+        gist = _gist(b)
+        group = seen[(b.candidate.project, b.candidate.source)]
+        if any(_jaccard(gist, g) > DUPLICATE_OVERLAP for g in group):
+            dropped.add(id(b))
+            continue
+        group.append(gist)
+    return [b for b in built if id(b) not in dropped], [b for b in built if id(b) in dropped]
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    return len(a & b) / len(a | b) if a | b else 1.0
 
 
 @dataclass(frozen=True)

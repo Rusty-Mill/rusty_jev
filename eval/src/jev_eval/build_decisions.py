@@ -23,7 +23,7 @@ from jev_eval.schema import Kind
 from jev_eval.server import ServerConfig, ServerLetterLogprob
 from jev_eval.remind_me import read_records
 
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 
 
 def build_all(
@@ -57,6 +57,9 @@ def build_all(
             tally[f"{c.source.value}: dropped, {result}"] += 1
         else:
             extracted.append(result)
+    extracted, duplicates = d.dedupe(extracted)
+    for b in duplicates:
+        tally[f"{b.candidate.source.value}: dropped, duplicate of a newer record"] += 1
     # Judging runs as its own pass: a server that swaps models (llama-swap) would otherwise
     # reload extractor and judge on every item.
     built: list[d.Built] = []
@@ -127,16 +130,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--judge-model", help="answer each Choice and preference question cold with this server model; drop records it finds obvious (outcome items are exempt)")
     ap.add_argument("--max-judge", type=float, default=0.9, help="drop when the judge gives the answer more than this")
+    ap.add_argument("--outcomes", action="store_true", help="also build 'did this decision hold up?' items (off: they are nearly all yes)")
     ap.add_argument("--progress", action="store_true")
     ap.add_argument("--progress-every", type=float, default=10.0)
     args = ap.parse_args(argv)
 
     records = list(read_records(args.export))[: args.limit]
+    outcome_fields = ("outcome",) if args.outcomes else ()
     cache = Cache(args.out_dir / f"extract-cache-{PROMPT_VERSION}.jsonl", PROMPT_VERSION)
     complete = chat_json(ChatConfig(base_url=args.base_url, model=args.model))
     progress = stderr_progress(args.progress_every) if args.progress else None
     built, tally = build_all(
-        records, complete, cache, args.max_leak, progress=progress,
+        records, complete, cache, args.max_leak, outcome_fields=outcome_fields, progress=progress,
         max_length_ratio=args.max_length_ratio, sample=args.sample, seed=args.seed,
         judge=_server_judge(args.base_url, args.judge_model), max_judge=args.max_judge,
     )
