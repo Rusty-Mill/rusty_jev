@@ -156,6 +156,30 @@ mod tests {
 
     use jev_core::Kind;
 
+    /// Read one whole HTTP request (headers, then `Content-Length` body bytes), so the
+    /// server never closes with request bytes unread, which would reset the connection.
+    fn read_request(stream: &mut std::net::TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+        let len = String::from_utf8_lossy(&head)
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().to_string())
+            })
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        let _ = stream.read_exact(&mut body);
+    }
+
     /// One-connection HTTP server on loopback that answers `reply` and counts connections.
     fn serve_once(reply: &'static str) -> (String, StdArc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -166,8 +190,7 @@ mod tests {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
                 seen.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
+                read_request(&mut stream);
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
@@ -250,8 +273,7 @@ mod tests {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            let mut buf = [0u8; 65536];
-            let _ = stream.read(&mut buf);
+            read_request(&mut stream);
             respond(&mut stream);
         });
         format!("http://{addr}/v1")
@@ -292,6 +314,10 @@ mod tests {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
             let _ = s.write_all(head.as_bytes());
             let _ = s.write_all(&vec![b' '; size as usize]);
+            // Close only after the client hangs up (EOF), skipping any request bytes the
+            // first read missed; closing earlier races the client's read with a reset.
+            let mut sink = [0u8; 4096];
+            while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
         });
         let err = scorer(url)
             .request("p", Instant::now() + ITEM_BUDGET)

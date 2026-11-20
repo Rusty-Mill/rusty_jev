@@ -186,6 +186,10 @@ def oversize(status: str) -> Callable[[socket.socket], None]:
         size = MAX_RESPONSE_BYTES + 1
         conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: {size}\r\n\r\n".encode())
         conn.sendall(b" " * size)
+        # Close only after the client hangs up (EOF), skipping any request bytes the first
+        # recv missed; closing earlier races the client's read with a reset.
+        while conn.recv(4096):
+            pass
 
     return respond
 
