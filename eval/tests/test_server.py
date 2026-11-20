@@ -1,12 +1,22 @@
 import json
 import math
+import socket
 import threading
+import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
 from jev_eval.schema import Item, Kind
-from jev_eval.server import ServerConfig, ServerLetterLogprob, letter_mass, parse_top_logprobs
+from jev_eval.server import (
+    MAX_RESPONSE_BYTES,
+    ServerConfig,
+    ServerLetterLogprob,
+    letter_mass,
+    parse_top_logprobs,
+    post_json,
+)
 
 
 def top(**probs: float) -> list[dict[str, object]]:
@@ -139,3 +149,63 @@ def test_a_spent_item_budget_stops_before_any_request(monkeypatch: pytest.Monkey
         assert Counting.hits == 0
     finally:
         target.shutdown()
+
+
+def raw_server(respond: Callable[[socket.socket], None]) -> str:
+    """Loopback server that reads one request, then hands the socket to `respond`."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def run() -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(65536)
+            try:
+                respond(conn)
+            except OSError:  # the client hung up first, which is what these tests provoke
+                return
+
+    threading.Thread(target=run, daemon=True).start()
+    return f"http://127.0.0.1:{listener.getsockname()[1]}/v1/chat/completions"
+
+
+def trickle(conn: socket.socket) -> None:
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+    for _ in range(100):
+        conn.sendall(b" ")
+        time.sleep(0.05)
+
+
+def slow_headers(conn: socket.socket) -> None:
+    for byte in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 100:
+        conn.sendall(bytes([byte]))
+        time.sleep(0.05)
+
+
+def oversize(status: str) -> Callable[[socket.socket], None]:
+    def respond(conn: socket.socket) -> None:
+        size = MAX_RESPONSE_BYTES + 1
+        conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: {size}\r\n\r\n".encode())
+        conn.sendall(b" " * size)
+
+    return respond
+
+
+@pytest.mark.parametrize("respond", [trickle, slow_headers], ids=["trickled-body", "trickled-headers"])
+def test_the_deadline_covers_headers_and_the_whole_body(respond: Callable[[socket.socket], None]) -> None:
+    """Each read arrives well inside the timeout, but the whole response does not."""
+    url = raw_server(respond)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError):
+        post_json(url, {}, timeout_s=0.5)
+    assert time.monotonic() - start < 2.0
+
+
+@pytest.mark.parametrize("status", ["200 OK", "500 Internal Server Error"])
+def test_oversize_bodies_are_refused_on_success_and_error(status: str) -> None:
+    with pytest.raises(RuntimeError, match="larger than"):
+        post_json(raw_server(oversize(status)), {}, timeout_s=5.0)
+
+
+def test_only_plain_http_urls_are_accepted() -> None:
+    with pytest.raises(ValueError, match="plain http"):
+        post_json("https://127.0.0.1/v1", {}, timeout_s=1.0)

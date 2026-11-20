@@ -96,7 +96,10 @@ as `APPROVED_SERVER` in both `serve/jev/src/blend_file.rs` and `jev_eval.blend_f
 URL or model, compared exactly, before sending anything. The build has no TLS transport,
 so no `https` URL is accepted. Changing the destination is a code change for review.
 Transport is direct in both languages: environment proxies (`HTTP_PROXY`, `ALL_PROXY`, …)
-are ignored and redirects are refused, so a request can only reach that URL.
+are ignored and redirects are refused, so a request can only reach that URL. Each request
+has one absolute deadline covering connect, headers and the whole body (ureq's global
+timeout; in Python a watchdog closes the socket when it passes). Response bodies, success
+or error, are capped at 1 MiB.
 Loaders in both languages bound the server settings (timeout ≤ 600 s, `top_logprobs`
 1–20, `floor` ≤ 0.01) and check the option-order table against the `orders.orderings`
 contract. Each component's distribution is checked before blending. The order cap is at
@@ -125,6 +128,11 @@ clean checkout's HEAD, both digests match the bytes it reads (the readout digest
 rechecked after loading), and the rows are exactly the items in file order. It then fails on any probability more than
 `--tol` (default 1e-4) apart or any changed top choice. Expect differences around 1e-5
 from float32 summation order.
+
+The letter scorer's implementation parity needs no live model: a deterministic fake
+server derives each logprob from the prompt it receives, Python records the results in
+`eval/tests/data/letter_replay.json`, and the Rust test suite replays the same rule against
+that file to 1e-12. A live 95-item run is a separate integration check.
 
 For a blend both sides call the 35B server, so server-side nondeterminism (llama-server
 logprobs can depend on the previous request) adds to the difference; against a

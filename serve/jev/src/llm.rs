@@ -21,6 +21,10 @@ use serde_json::{Value, json};
 /// (`jev_eval.server.ITEM_BUDGET_S`).
 pub const ITEM_BUDGET: Duration = Duration::from_secs(600);
 
+/// Largest response body read (`jev_eval.server.MAX_RESPONSE_BYTES`); a top-20 logprobs
+/// reply is a few KB.
+pub const MAX_RESPONSE_BYTES: u64 = 1 << 20;
+
 /// Server scorer settings; field meanings as `jev_eval.server.ServerConfig`.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -95,6 +99,8 @@ impl ServerScorer {
         }
         response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
             .read_json::<Value>()
             .map_err(|e| ScoreError(format!("{url}: {e}")))
     }
@@ -234,6 +240,185 @@ mod tests {
         let err = s.request("p", Instant::now()).unwrap_err();
         assert!(err.0.contains("budget"), "{}", err.0);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Loopback server that reads one request, then hands the stream to `respond`.
+    fn serve_with(respond: impl FnOnce(&mut std::net::TcpStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 65536];
+            let _ = stream.read(&mut buf);
+            respond(&mut stream);
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn the_deadline_covers_the_whole_body() {
+        let url = serve_with(|s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+            for _ in 0..100 {
+                if s.write_all(b" ").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let mut s = scorer(url);
+        s.cfg.timeout = Duration::from_millis(500);
+        let start = Instant::now();
+        let deadline = start + ITEM_BUDGET;
+        let err = s.request("p", deadline).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(
+            err.0.to_lowercase().contains("timeout") || err.0.contains("timed out"),
+            "{}",
+            err.0
+        );
+    }
+
+    #[test]
+    fn oversize_bodies_are_refused() {
+        let url = serve_with(|s| {
+            let size = MAX_RESPONSE_BYTES + 1;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&vec![b' '; size as usize]);
+        });
+        let err = scorer(url)
+            .request("p", Instant::now() + ITEM_BUDGET)
+            .unwrap_err();
+        assert!(
+            err.0.to_lowercase().contains("limit") || err.0.contains("large"),
+            "{}",
+            err.0
+        );
+    }
+
+    /// `replay_top_logprobs` from eval/tests/test_letter_replay.py: one entry per letter,
+    /// derived from sha256(prompt, NUL, letter).
+    fn replay_top_logprobs(prompt: &str) -> Value {
+        use sha2::{Digest, Sha256};
+        let entries: Vec<Value> = ('A'..='Z')
+            .map(|letter| {
+                let h = Sha256::digest(format!("{prompt}\u{0}{letter}").as_bytes());
+                let space = if h[1] & 1 == 1 { " " } else { "" };
+                json!({"token": format!("{space}{letter}"), "logprob": -f64::from(h[0]) / 32.0})
+            })
+            .collect();
+        Value::Array(entries)
+    }
+
+    /// Loopback keep-alive server answering every chat request with the replay rule.
+    fn replay_server() -> String {
+        use std::io::BufRead;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                    let mut writer = stream;
+                    loop {
+                        let mut len = 0usize;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let header = line.trim_end().to_ascii_lowercase();
+                            if header.is_empty() {
+                                break;
+                            }
+                            if let Some(v) = header.strip_prefix("content-length:") {
+                                len = v.trim().parse().expect("length");
+                            }
+                        }
+                        let mut body = vec![0u8; len];
+                        reader.read_exact(&mut body).expect("body");
+                        let req: Value = serde_json::from_slice(&body).expect("json");
+                        let prompt = req["messages"][0]["content"].as_str().expect("prompt");
+                        let top = replay_top_logprobs(prompt);
+                        let reply = json!({"choices": [{"logprobs": {"content": [{"top_logprobs": top}]}}]})
+                            .to_string();
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", reply.len());
+                        if writer.write_all(head.as_bytes()).is_err()
+                            || writer.write_all(reply.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn replay_matches_the_python_golden_file() {
+        let golden: Value =
+            serde_json::from_str(include_str!("../../../eval/tests/data/letter_replay.json"))
+                .expect("golden");
+        let table: BTreeMap<usize, Vec<Vec<usize>>> = golden["orderings"]
+            .as_object()
+            .expect("orderings")
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.parse().expect("key"),
+                    serde_json::from_value(v.clone()).expect("perms"),
+                )
+            })
+            .collect();
+        let cap = usize::try_from(golden["order_cap"].as_u64().expect("cap")).expect("cap fits");
+        let scorer = ServerScorer::new(ServerConfig {
+            base_url: replay_server(),
+            model: "m".into(),
+            max_state_chars: usize::try_from(golden["max_state_chars"].as_u64().expect("chars"))
+                .expect("fits"),
+            top_logprobs: 20,
+            floor: golden["floor"].as_f64().expect("floor"),
+            timeout: Duration::from_secs(10),
+            orderings: Orderings::new(table, cap).expect("table"),
+            tag: "replay".into(),
+        });
+        for item in golden["items"].as_array().expect("items") {
+            let kind: Kind = item["kind"]
+                .as_str()
+                .expect("kind")
+                .parse()
+                .expect("known kind");
+            let options: Vec<String> =
+                serde_json::from_value(item["options"].clone()).expect("options");
+            let q = Question::new(
+                kind,
+                item["state"].as_str().expect("state").into(),
+                item["question"].as_str().expect("question").into(),
+                options,
+            )
+            .expect("question");
+            let want: Vec<f64> = serde_json::from_value(item["probs"].clone()).expect("probs");
+            let got = scorer.score(&q).expect("scores");
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!(
+                    (g - w).abs() <= 1e-12,
+                    "{}: rust {got:?} python {want:?}",
+                    q.question()
+                );
+            }
+        }
     }
 
     #[test]

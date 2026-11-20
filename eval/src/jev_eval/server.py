@@ -4,18 +4,23 @@ Asks for one token with `top_logprobs` and reads the probability of each option 
 Letters missing from the top-k get a small floor so no option has zero probability.
 Standard library only.
 
-Transport is direct: environment proxies are ignored and redirects are not followed, so
-requests go only to the configured URL. Each item has a total time budget across all its
-order requests (`ITEM_BUDGET_S`), on top of the per-request timeout.
+Transport is plain HTTP through `http.client`, which never consults environment proxies
+and never follows redirects, so requests go only to the configured URL. Each request
+has an absolute deadline covering connect, headers and the whole body, enforced by
+closing the socket when it passes, and response bodies are capped at
+`MAX_RESPONSE_BYTES`. Each item also has a total budget across all its order requests
+(`ITEM_BUDGET_S`).
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
+import socket
+import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,15 +37,60 @@ from jev_eval.schema import Item
 ITEM_BUDGET_S = 600.0
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse every redirect; urllib then raises the 3xx as an HTTPError."""
+# Largest response body read, success or error; must match `MAX_RESPONSE_BYTES` in
+# serve/jev/src/llm.rs. A top-20 logprobs reply is a few KB.
+MAX_RESPONSE_BYTES = 1 << 20
+_CHUNK = 64 * 1024
 
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
+
+def _abort(conn: http.client.HTTPConnection) -> None:
+    """Deadline hit: shut the socket so any blocked read or write returns at once."""
+    sock = conn.sock
+    if sock is None:  # not connected yet, or already closed by the request path
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:  # the request finished and closed it in the meantime; nothing to stop
+        return
 
 
-# Direct transport: no environment proxies (an empty ProxyHandler), no redirects.
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+def _read_capped(resp: http.client.HTTPResponse, deadline: float) -> bytes:
+    """The whole body, refusing more than `MAX_RESPONSE_BYTES` or reading past `deadline`."""
+    chunks: list[bytes] = []
+    size = 0
+    while chunk := resp.read(_CHUNK):
+        size += len(chunk)
+        if size > MAX_RESPONSE_BYTES:
+            raise RuntimeError(f"server response is larger than {MAX_RESPONSE_BYTES} bytes")
+        if time.monotonic() > deadline:
+            raise TimeoutError("server response did not finish before the deadline")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+    """POST `payload` to `url` directly and parse the JSON reply, all within `timeout_s`."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "http" or not parts.hostname:
+        raise ValueError(f"only plain http://host URLs are supported, got {url!r}")
+    deadline = time.monotonic() + timeout_s
+    conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout_s)
+    watchdog = threading.Timer(timeout_s, _abort, (conn,))
+    watchdog.start()
+    try:
+        conn.request("POST", parts.path or "/", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = _read_capped(resp, deadline)
+    except (OSError, http.client.HTTPException) as e:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{url}: no complete response within {timeout_s:.0f}s") from e
+        raise
+    finally:
+        watchdog.cancel()
+        conn.close()
+    if resp.status != 200:
+        raise RuntimeError(f"server returned {resp.status}: {body[:300]!r}")
+    return json.loads(body)
 
 
 @dataclass(frozen=True)
@@ -109,16 +159,8 @@ class ServerLetterLogprob:
             # Thinking models (Qwen3) must answer directly; ignored by servers that don't know it.
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        req = urllib.request.Request(
-            self._cfg.base_url.rstrip("/") + "/chat/completions",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            with _DIRECT.open(req, timeout=min(self._cfg.timeout_s, remaining)) as resp:
-                return json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f"server returned {e.code}: {e.read()[:300]!r}") from e
+        url = self._cfg.base_url.rstrip("/") + "/chat/completions"
+        return post_json(url, payload, min(self._cfg.timeout_s, remaining))
 
     def _one_order(self, item: Item) -> Vec:
         body = self._request(render(item, self._cfg.max_state_chars))
