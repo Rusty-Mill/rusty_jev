@@ -38,8 +38,8 @@ def test_eligibility_matches_m0_bar() -> None:
 
 def test_candidates_by_type_and_outcome() -> None:
     assert [c.source for c in d.candidates(rec(1), ["outcome"])] == [d.Source.DECISION]
-    both = d.candidates(rec(1, outcome="superseded"), ["outcome"])
-    assert [c.source for c in both] == [d.Source.DECISION, d.Source.OUTCOME] and both[1].outcome is False
+    stale = d.candidates(rec(1, outcome="superseded"), ["outcome"])
+    assert [c.source for c in stale] == [d.Source.OUTCOME] and stale[0].outcome is False
     assert d.candidates(rec(1, outcome="done"), ["outcome"])[1].outcome is True
     assert [c.source for c in d.candidates(rec(2, "preference"), ["outcome"])] == [d.Source.PREFERENCE]
     assert d.candidates(rec(3, "fact"), ["outcome"]) == []
@@ -359,7 +359,7 @@ def test_build_all_never_sends_outcomes_to_the_grader(tmp_path) -> None:
         calls.append([item.id for _, item in pairs])
         return [float(item.id.endswith("r2")) for _, item in pairs]
 
-    mixed = [rec(1, outcome="done"), rec(2), rec(3, outcome="superseded")]
+    mixed = [rec(1, outcome="done"), rec(2), rec(3, outcome="done")]
     built, tally = build_all(mixed, unique_decision, Cache(tmp_path / "c.jsonl", "v"), 0.34, grader=grader, keep_frac=0.5)
     assert calls == [["decision:r1", "decision:r2", "decision:r3"]]
     assert [i.id for b in built for i in b.items] == ["decision:r1", "outcome:r1", "decision:r2", "outcome:r3"]
@@ -387,3 +387,9 @@ def test_extract_cache_misses_when_the_memory_text_changes(tmp_path) -> None:
     edited = {**rec(1), "content": "memory 1: Picked a SQLite table polled by workers over Redis and RQ."}
     build_all([edited], fake, Cache(tmp_path / "c.jsonl", "v"), 0.34)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("outcome", ["superseded", "reverted", "abandoned"])
+def test_stale_decisions_yield_no_choice_item_even_with_outcomes_off(outcome) -> None:
+    assert d.candidates(rec(1, outcome=outcome), []) == []
+    assert [c.source for c in d.candidates(rec(1, outcome="done"), [])] == [d.Source.DECISION]

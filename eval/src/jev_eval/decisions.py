@@ -141,7 +141,12 @@ def project_of(rec: Mapping[str, object]) -> str:
 
 
 def candidates(rec: Mapping[str, object], outcome_fields: Iterable[str]) -> list[Candidate]:
-    """Zero, one or two candidates per record: a decision can also yield an outcome item."""
+    """Zero, one or two candidates per record: a decision can also yield an outcome item.
+
+    A decision whose top-level outcome says it no longer holds (superseded, reverted,
+    abandoned) is stale, so it yields no Choice item; it can still yield an outcome item.
+    remind-me's resolve sets that outcome without `superseded_by`, so `eligible` misses it.
+    """
     if not eligible(rec):
         return []
     mtype = rec.get("memory_type")
@@ -155,7 +160,8 @@ def candidates(rec: Mapping[str, object], outcome_fields: Iterable[str]) -> list
         return [Candidate(source=Source.PREFERENCE, **base)]
     if mtype != "decision":
         return []
-    found = [Candidate(source=Source.DECISION, **base)]
+    stale = _verdict(rec.get("outcome")) is False
+    found = [] if stale else [Candidate(source=Source.DECISION, **base)]
     held = outcome_of(rec, outcome_fields)
     if held is not None:
         found.append(Candidate(source=Source.OUTCOME, outcome=held, **base))
