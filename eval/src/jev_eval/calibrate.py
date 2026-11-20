@@ -16,10 +16,15 @@ from jev_eval.progress import Progress, track
 from jev_eval.schema import Item
 
 
+# Supported temperatures; the Rust server (`jev_core::Temperature`) accepts the same range.
+# Fits search [0.05, 20]; the bound keeps log(p) / t finite for every clipped p.
+T_MIN, T_MAX = 0.01, 100.0
+
+
 def apply_temperature(p: Vec, t: float) -> Vec:
-    """Rescale one distribution by temperature `t` (> 0)."""
-    if t <= 0:
-        raise ValueError(f"temperature must be positive, got {t}")
+    """Rescale one distribution by temperature `t` in [T_MIN, T_MAX]."""
+    if not T_MIN <= t <= T_MAX:
+        raise ValueError(f"temperature must be in [{T_MIN}, {T_MAX}], got {t}")
     logits = np.log(np.clip(p, EPS, 1.0)) / t
     w = np.exp(logits - logits.max())
     return w / np.sort(w).sum()  # sorted sum: bit-identical under option permutation

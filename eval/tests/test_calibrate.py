@@ -12,8 +12,15 @@ def test_temperature_keeps_ranking_and_softens() -> None:
     assert list(np.argsort(soft)) == list(np.argsort(p))
     assert soft.max() < p.max()
     assert apply_temperature(p, 1.0) == pytest.approx(p)
-    with pytest.raises(ValueError):
-        apply_temperature(p, 0.0)
+    for bad in (0.0, -1.0, 0.009, 100.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="temperature must be in"):
+            apply_temperature(p, bad)
+
+
+@pytest.mark.parametrize("t", [0.01, 100.0])
+def test_extreme_supported_temperatures_stay_finite(t: float) -> None:
+    out = apply_temperature(np.array([1.0, 0.0, 1e-300]), t)
+    assert np.all(np.isfinite(out)) and out.sum() == pytest.approx(1.0)
 
 
 def test_fit_softens_overconfident_predictions() -> None:

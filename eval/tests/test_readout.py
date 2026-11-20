@@ -204,3 +204,11 @@ def test_resume_refuses_checkpoint_without_val_scores() -> None:
     legacy = {"history": [1.0, 0.9]}  # written before per-epoch validation existed
     with pytest.raises(ValueError, match="lacks per-epoch val scores"):
         r.BestEpoch(model(), tokenize, data(), Path("."), r.TrainConfig(), resume=legacy)
+
+
+def test_tokenizer_must_truncate_and_pad_on_the_right() -> None:
+    r.check_tokenizer_sides("right", "right")
+    with pytest.raises(ValueError, match="truncation_side is 'left'"):
+        r.check_tokenizer_sides("left", "right")
+    with pytest.raises(ValueError, match="padding_side is 'left'"):
+        r.check_tokenizer_sides("right", "left")
