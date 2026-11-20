@@ -38,6 +38,21 @@ ARTIFACTS = (
 )
 
 
+# Largest allowed deviation of a distribution's sum from 1; `jev_core::SUM_TOL` matches.
+SUM_TOL = 1e-6
+
+
+def check_distribution(p: Vec, k: int) -> None:
+    """Raise unless `p` is `k` finite probabilities in [0, 1] summing to 1 within SUM_TOL."""
+    if p.shape != (k,):
+        raise ValueError(f"{p.shape[0] if p.ndim == 1 else p.shape} probabilities for {k} options")
+    bad = np.flatnonzero(~((p >= 0.0) & (p <= 1.0)))  # NaN fails both comparisons
+    if bad.size:
+        raise ValueError(f"probability {int(bad[0])} is {p[bad[0]]}, not in [0, 1]")
+    if abs(float(p.sum()) - 1.0) > SUM_TOL:
+        raise ValueError(f"probabilities sum to {float(p.sum())}, not 1 within {SUM_TOL:g}")
+
+
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -116,8 +131,11 @@ def compare(items: Sequence[Item], python: Callable[[Item], Vec], rust: Sequence
         raise ValueError(f"need equal, non-empty inputs; got {len(items)} items and {len(rust)} rust rows")
     py = [python(i) for i in items]
     for item, p, r in zip(items, py, rust, strict=True):
-        if p.shape != r.shape:
-            raise ValueError(f"item {item.id}: python has {p.shape[0]} probabilities, rust {r.shape[0]}")
+        for side, v in (("python", p), ("rust", r)):
+            try:
+                check_distribution(v, len(item.options))
+            except ValueError as e:
+                raise ValueError(f"item {item.id}: {side} breaks the probability contract: {e}") from e
     diffs = [float(np.max(np.abs(p - r))) for p, r in zip(py, rust, strict=True)]
     worst = int(np.argmax(diffs))
     targets = [np.asarray(i.target, dtype=np.float64) for i in items]

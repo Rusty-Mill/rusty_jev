@@ -8,7 +8,7 @@
 mod prob;
 mod question;
 
-pub use prob::{Temperature, apply_temperature, argmax, softmax};
+pub use prob::{SUM_TOL, Temperature, apply_temperature, argmax, check_distribution, softmax};
 pub use question::{InvalidQuestion, Kind, Question};
 
 use std::fmt;
@@ -32,7 +32,8 @@ pub trait Scorer: Send + Sync {
     /// Stable identifier reported with every prediction, e.g. `readout:m2b-readout+T=0.84`.
     fn name(&self) -> &str;
 
-    /// One probability per option, summing to 1.
+    /// One probability per option, summing to 1. Callers enforce this with
+    /// [`check_distribution`] before trusting the result.
     fn score(&self, question: &Question) -> Result<Vec<f64>, ScoreError>;
 }
 

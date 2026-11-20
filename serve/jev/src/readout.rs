@@ -78,7 +78,9 @@ impl Readout {
         let meta: Meta = serde_json::from_slice(&readout_json).context("parsing readout.json")?;
         let temperature = Temperature::new(meta.temperature).with_context(|| {
             format!(
-                "readout.json: temperature must be positive, got {}",
+                "readout.json: temperature must be in [{}, {}], got {}",
+                Temperature::MIN,
+                Temperature::MAX,
                 meta.temperature
             )
         })?;

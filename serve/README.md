@@ -41,6 +41,11 @@ curl -s localhost:8090/v1/score -H 'content-type: application/json' -d '{
 blank question or option, a wrong option count or an unknown field is a 4xx with
 `{error}`; a model failure is a 500.
 
+Probability contract: a reply is only sent when `probs` has exactly one entry per
+option, each finite and in [0, 1], summing to 1 within 1e-6; anything else is a 500.
+`jev predict` and `jev-parity` enforce the same rule. Temperatures must lie in
+[0.01, 100] in both languages (fits search [0.05, 20]), which keeps scaling finite.
+
 The API has no authentication, so `serve` refuses any `--addr` that is not a loopback IP.
 At most 2 questions are scored at once (each already uses every core); further requests
 get 503 immediately instead of queueing.

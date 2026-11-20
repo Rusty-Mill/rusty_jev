@@ -3,13 +3,21 @@
 /// Floor applied before taking logs, as `jev_eval.metrics.EPS`.
 const EPS: f64 = 1e-12;
 
-/// A strictly positive, finite temperature.
+/// Largest allowed deviation of a distribution's sum from 1 (`jev_eval.parity.SUM_TOL`).
+pub const SUM_TOL: f64 = 1e-6;
+
+/// A temperature in `[Temperature::MIN, Temperature::MAX]`, the range `jev_eval` accepts.
+/// Fitted temperatures come from a search over `[0.05, 20]`; the bound keeps
+/// `ln(p) / t` finite for every clipped `p`, so scaling never yields NaN.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Temperature(f64);
 
 impl Temperature {
+    pub const MIN: f64 = 0.01;
+    pub const MAX: f64 = 100.0;
+
     pub fn new(t: f64) -> Option<Self> {
-        (t.is_finite() && t > 0.0).then_some(Self(t))
+        (Self::MIN..=Self::MAX).contains(&t).then_some(Self(t))
     }
 
     pub fn get(self) -> f64 {
@@ -37,6 +45,28 @@ pub fn softmax(z: &[f64]) -> Vec<f64> {
 pub fn apply_temperature(p: &[f64], t: Temperature) -> Vec<f64> {
     let logits: Vec<f64> = p.iter().map(|x| x.clamp(EPS, 1.0).ln() / t.get()).collect();
     softmax(&logits)
+}
+
+/// Check the probability contract: exactly `k` entries, each finite and in `[0, 1]`,
+/// summing to 1 within [`SUM_TOL`]. The error says which rule failed.
+pub fn check_distribution(p: &[f64], k: usize) -> Result<(), String> {
+    if p.len() != k {
+        return Err(format!("{} probabilities for {k} options", p.len()));
+    }
+    if let Some((i, x)) = p
+        .iter()
+        .enumerate()
+        .find(|(_, x)| !(0.0..=1.0).contains(*x))
+    {
+        return Err(format!("probability {i} is {x}, not in [0, 1]"));
+    }
+    let sum: f64 = p.iter().sum();
+    if (sum - 1.0).abs() > SUM_TOL {
+        return Err(format!(
+            "probabilities sum to {sum}, not 1 within {SUM_TOL:e}"
+        ));
+    }
+    Ok(())
 }
 
 /// Index of the largest probability; the first one on ties (as numpy's `argmax`).
@@ -83,8 +113,8 @@ mod tests {
             &apply_temperature(&p, Temperature::new(1.0).expect("t")),
             &p
         ));
-        let flat = apply_temperature(&p, Temperature::new(1e9).expect("t"));
-        assert!(flat.iter().all(|x| (x - 1.0 / 3.0).abs() < 1e-6));
+        let flat = apply_temperature(&p, Temperature::new(Temperature::MAX).expect("t"));
+        assert!(flat.iter().all(|x| (x - 1.0 / 3.0).abs() < 0.02));
     }
 
     #[test]
@@ -99,6 +129,46 @@ mod tests {
         assert!(Temperature::new(-1.0).is_none());
         assert!(Temperature::new(f64::NAN).is_none());
         assert!(Temperature::new(f64::INFINITY).is_none());
+        assert!(Temperature::new(0.009).is_none());
+        assert!(Temperature::new(100.1).is_none());
+    }
+
+    #[test]
+    fn extreme_supported_temperatures_stay_finite() {
+        for t in [Temperature::MIN, Temperature::MAX] {
+            let p = apply_temperature(&[1.0, 0.0, 1e-300], Temperature::new(t).expect("t"));
+            assert_eq!(check_distribution(&p, 3), Ok(()), "t={t}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn distribution_contract() {
+        assert_eq!(check_distribution(&[0.25, 0.75], 2), Ok(()));
+        assert_eq!(
+            check_distribution(&[1.0], 2),
+            Err("1 probabilities for 2 options".into())
+        );
+        assert!(
+            check_distribution(&[f64::NAN, 1.0], 2)
+                .unwrap_err()
+                .contains("probability 0 is NaN")
+        );
+        assert!(
+            check_distribution(&[f64::INFINITY, 0.0], 2)
+                .unwrap_err()
+                .contains("not in [0, 1]")
+        );
+        assert!(
+            check_distribution(&[-0.1, 1.1], 2)
+                .unwrap_err()
+                .contains("probability 0 is -0.1")
+        );
+        assert!(
+            check_distribution(&[0.5, 0.6], 2)
+                .unwrap_err()
+                .contains("sum to")
+        );
+        assert_eq!(check_distribution(&[0.5, 0.5 + 1e-7], 2), Ok(()));
     }
 
     #[test]

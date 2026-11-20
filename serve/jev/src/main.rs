@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use jev_core::Scorer;
+use jev_core::{Scorer, check_distribution};
 use serde::{Deserialize, Serialize};
 
 use crate::http::ScoreRequest;
@@ -157,6 +157,9 @@ fn predict(model: PathBuf, items: PathBuf) -> Result<()> {
         let probs = scorer
             .score(&question)
             .with_context(|| format!("item {}", item.id))?;
+        check_distribution(&probs, question.options().len())
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("item {}: probability contract", item.id))?;
         rows.push((item.id, probs));
     }
     let receipt = Receipt {

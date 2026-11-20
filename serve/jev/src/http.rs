@@ -4,7 +4,8 @@
 //!   `{model, probs, choice}`; probabilities follow the request's option order.
 //! - `GET /healthz` returns `{model}` once the model is loaded.
 //!
-//! Invalid questions get 422 with `{error}`; scorer failures get 500. At most
+//! Invalid questions get 422 with `{error}`; scorer failures, and scorer output that is
+//! not one probability in [0, 1] per option summing to 1, get 500. At most
 //! `max_in_flight` questions are scored at once; requests beyond that get 503 at once
 //! rather than queueing without bound.
 
@@ -16,7 +17,7 @@ use axum::extract::{Json, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use jev_core::{Kind, Question, Scorer, argmax};
+use jev_core::{Kind, Question, Scorer, argmax, check_distribution};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -105,6 +106,7 @@ async fn score(
     // the blocking task, so the bound holds even if the client disconnects mid-score.
     let scorer = app.scorer;
     let model = scorer.name().to_string();
+    let k = question.options().len();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         scorer.score(&question)
@@ -120,6 +122,12 @@ async fn score(
             );
         }
     };
+    if let Err(e) = check_distribution(&probs, k) {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("scorer broke the probability contract: {e}"),
+        );
+    }
     let Some(choice) = argmax(&probs) else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -152,8 +160,13 @@ mod tests {
         }
 
         fn score(&self, q: &Question) -> Result<Vec<f64>, ScoreError> {
-            if q.question() == "boom" {
-                return Err(ScoreError("backend down".into()));
+            match q.question() {
+                "boom" => return Err(ScoreError("backend down".into())),
+                "short" => return Ok(vec![1.0]),
+                "nan" => return Ok(vec![f64::NAN, 1.0]),
+                "negative" => return Ok(vec![-0.5, 1.5]),
+                "unnormalised" => return Ok(vec![0.5, 0.6]),
+                _ => {}
             }
             Ok(softmax(
                 &q.options()
@@ -220,6 +233,26 @@ mod tests {
             post_json(r#"{"kind":"choice","question":"boom","options":["a","b"]}"#).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["error"], "scoring failed: backend down");
+    }
+
+    #[tokio::test]
+    async fn contract_breaking_scores_are_500() {
+        for (question, expected) in [
+            ("short", "1 probabilities for 2 options"),
+            ("nan", "probability 0 is NaN"),
+            ("negative", "probability 0 is -0.5"),
+            ("unnormalised", "sum to"),
+        ] {
+            let body =
+                format!(r#"{{"kind":"choice","question":"{question}","options":["a","b"]}}"#);
+            let (status, body) = post_json(&body).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{question}");
+            let msg = body["error"].as_str().expect("message");
+            assert!(
+                msg.contains("probability contract") && msg.contains(expected),
+                "{question}: {msg}"
+            );
+        }
     }
 
     #[tokio::test]

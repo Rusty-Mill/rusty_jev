@@ -45,8 +45,27 @@ def test_choice_flip_fails_even_within_tolerance() -> None:
 def test_length_and_shape_mismatches_are_errors() -> None:
     with pytest.raises(ValueError, match="1 items and 0 rust rows"):
         compare([item("x")], python, [])
-    with pytest.raises(ValueError, match="python has 3 probabilities, rust 2"):
+    with pytest.raises(ValueError, match="rust breaks the probability contract: 2 probabilities for 3 options"):
         compare([item("x")], python, [np.array([0.5, 0.5])])
+
+
+@pytest.mark.parametrize(
+    ("rust", "match"),
+    [
+        ([np.nan, 0.5, 0.5], "probability 0 is nan"),
+        ([np.inf, 0.0, 0.0], "probability 0 is inf"),
+        ([-0.1, 0.6, 0.5], "probability 0 is -0.1"),
+        ([0.5, 0.5, 0.5], "sum to 1.5"),
+    ],
+)
+def test_contract_breaking_rust_rows_are_rejected(rust: list[float], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        compare([item("x")], python, [np.array(rust)])
+
+
+def test_contract_applies_to_python_too() -> None:
+    with pytest.raises(ValueError, match="python breaks the probability contract"):
+        compare([item("x")], lambda _: np.array([0.5, 0.6, 0.0]), [python(item("x"))])
 
 
 def test_binding_accepts_exact_rows() -> None:
