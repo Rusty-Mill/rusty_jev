@@ -12,7 +12,7 @@ use candle_core::{D, DType, Device, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
 use candle_transformers::models::modernbert::{Config, ModernBert};
 use jev_core::{
-    Question, ScoreError, Scorer, Temperature, apply_temperature, in_text_order, softmax,
+    Kind, Question, ScoreError, Scorer, Temperature, apply_temperature, in_text_order, softmax,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -121,6 +121,21 @@ impl Readout {
         })
     }
 
+    /// The same readout without its fitted temperature, as a blend component: the blend
+    /// weights absorb the temperature (`jev_eval.cli._blend` does the same).
+    pub fn untempered(mut self) -> Self {
+        self.temperature = Temperature::new(1.0).expect("1.0 is in the supported range");
+        if let Some(cut) = self.name.find("+T=") {
+            let digest_tag = self
+                .name
+                .rfind('#')
+                .map(|i| self.name[i..].to_string())
+                .unwrap_or_default();
+            self.name = format!("{}+T=1.00{digest_tag}", &self.name[..cut]);
+        }
+        self
+    }
+
     /// sha256 over the artifacts this readout was loaded from; see [`artifact_digest`].
     pub fn digest(&self) -> &str {
         &self.digest
@@ -163,6 +178,10 @@ impl Readout {
 impl Scorer for Readout {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn max_options(&self) -> usize {
+        Kind::Choice.arity().1
     }
 
     fn score(&self, question: &Question) -> Result<Vec<f64>, ScoreError> {

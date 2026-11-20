@@ -5,7 +5,9 @@
 //! jev predict --model DIR --items FILE.jsonl     # stdout: a {"receipt"} line, then {"id", "probs"} lines
 //! ```
 
+mod blend_file;
 mod http;
+mod llm;
 mod readout;
 
 use std::io::{BufWriter, Write};
@@ -20,23 +22,30 @@ use serde::{Deserialize, Serialize};
 use crate::http::ScoreRequest;
 use crate::readout::Readout;
 
-const USAGE: &str = "usage:\n  jev serve --model DIR [--addr HOST:PORT]\n  jev predict --model DIR --items FILE.jsonl";
+const USAGE: &str = "usage:\n  jev serve (--model DIR | --blend FILE) [--addr HOST:PORT]\n  jev predict (--model DIR | --blend FILE) --items FILE.jsonl";
 const DEFAULT_ADDR: &str = "127.0.0.1:8090";
 /// Requests scored concurrently; more get 503. Each scoring already uses every core, so
 /// a larger bound adds memory and latency, not throughput.
 const MAX_IN_FLIGHT: usize = 2;
 
+/// What to serve: a readout directory alone, or a blend artifact.
+#[derive(Debug, PartialEq)]
+enum Source {
+    Readout(PathBuf),
+    Blend(PathBuf),
+}
+
 #[derive(Debug, PartialEq)]
 enum Command {
-    Serve { model: PathBuf, addr: String },
-    Predict { model: PathBuf, items: PathBuf },
+    Serve { source: Source, addr: String },
+    Predict { source: Source, items: PathBuf },
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args).with_context(|| USAGE.to_string())? {
-        Command::Serve { model, addr } => serve(model, &addr),
-        Command::Predict { model, items } => predict(model, items),
+        Command::Serve { source, addr } => serve(&source, &addr),
+        Command::Predict { source, items } => predict(&source, items),
     }
 }
 
@@ -45,12 +54,14 @@ fn parse(args: &[String]) -> Result<Command> {
         bail!("missing command");
     };
     let mut model = None;
+    let mut blend = None;
     let mut addr = None;
     let mut items = None;
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let slot = match flag.as_str() {
             "--model" => &mut model,
+            "--blend" => &mut blend,
             "--addr" => &mut addr,
             "--items" => &mut items,
             other => bail!("unknown flag {other}"),
@@ -60,14 +71,18 @@ fn parse(args: &[String]) -> Result<Command> {
         };
         *slot = Some(value.clone());
     }
-    let model = PathBuf::from(model.context("--model is required")?);
+    let source = match (model, blend) {
+        (Some(dir), None) => Source::Readout(dir.into()),
+        (None, Some(file)) => Source::Blend(file.into()),
+        _ => bail!("give exactly one of --model or --blend"),
+    };
     match cmd.as_str() {
         "serve" if items.is_none() => Ok(Command::Serve {
-            model,
+            source,
             addr: addr.unwrap_or_else(|| DEFAULT_ADDR.into()),
         }),
         "predict" if addr.is_none() => Ok(Command::Predict {
-            model,
+            source,
             items: PathBuf::from(items.context("--items is required")?),
         }),
         "serve" | "predict" => bail!("flag not valid for {cmd}"),
@@ -75,9 +90,24 @@ fn parse(args: &[String]) -> Result<Command> {
     }
 }
 
-fn serve(model: PathBuf, addr: &str) -> Result<()> {
+/// The scorer for `source` and its digest (readout artifact digest, or the blend file's sha256).
+fn load(source: &Source) -> Result<(Arc<dyn Scorer>, String)> {
+    match source {
+        Source::Readout(dir) => {
+            let readout = Readout::load(dir)?;
+            let digest = readout.digest().to_string();
+            Ok((Arc::new(readout), digest))
+        }
+        Source::Blend(file) => {
+            let loaded = blend_file::load(file)?;
+            Ok((Arc::new(loaded.blend), loaded.digest))
+        }
+    }
+}
+
+fn serve(source: &Source, addr: &str) -> Result<()> {
     let addr = loopback(addr)?;
-    let scorer: Arc<dyn Scorer> = Arc::new(Readout::load(&model)?);
+    let (scorer, _) = load(source)?;
     eprintln!("loaded {}", scorer.name());
     let runtime = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     runtime.block_on(async {
@@ -119,7 +149,9 @@ struct ItemLine {
 struct Receipt<'a> {
     jev_version: &'a str,
     git_commit: &'a str,
-    model_dir: String,
+    model_kind: &'a str,
+    model_path: String,
+    model_name: &'a str,
     model_digest: &'a str,
     items_file: String,
     items_sha256: String,
@@ -134,8 +166,8 @@ struct Prediction<'a> {
 
 /// Score every item, then write `{"receipt": …}` and one `{id, probs}` line per item, in
 /// file order. Nothing is written unless every item scores.
-fn predict(model: PathBuf, items: PathBuf) -> Result<()> {
-    let scorer = Readout::load(&model)?;
+fn predict(source: &Source, items: PathBuf) -> Result<()> {
+    let (scorer, model_digest) = load(source)?;
     let bytes = std::fs::read(&items).with_context(|| format!("reading {}", items.display()))?;
     let text =
         std::str::from_utf8(&bytes).with_context(|| format!("{} is not UTF-8", items.display()))?;
@@ -165,8 +197,15 @@ fn predict(model: PathBuf, items: PathBuf) -> Result<()> {
     let receipt = Receipt {
         jev_version: env!("CARGO_PKG_VERSION"),
         git_commit: env!("JEV_GIT_COMMIT"),
-        model_dir: model.display().to_string(),
-        model_digest: scorer.digest(),
+        model_kind: match source {
+            Source::Readout(_) => "readout",
+            Source::Blend(_) => "blend",
+        },
+        model_path: match source {
+            Source::Readout(p) | Source::Blend(p) => p.display().to_string(),
+        },
+        model_name: scorer.name(),
+        model_digest: &model_digest,
         items_file: items.display().to_string(),
         items_sha256: readout::sha256_hex(&bytes),
         items: rows.len(),
@@ -194,7 +233,7 @@ mod tests {
         assert_eq!(
             parse(&args("serve --model m")).expect("parses"),
             Command::Serve {
-                model: "m".into(),
+                source: Source::Readout("m".into()),
                 addr: DEFAULT_ADDR.into()
             }
         );
@@ -205,7 +244,14 @@ mod tests {
         assert_eq!(
             parse(&args("predict --items t.jsonl --model m")).expect("parses"),
             Command::Predict {
-                model: "m".into(),
+                source: Source::Readout("m".into()),
+                items: "t.jsonl".into()
+            }
+        );
+        assert_eq!(
+            parse(&args("predict --blend b.json --items t.jsonl")).expect("parses"),
+            Command::Predict {
+                source: Source::Blend("b.json".into()),
                 items: "t.jsonl".into()
             }
         );
@@ -230,6 +276,8 @@ mod tests {
             "run --model m",
             "serve --model",
             "serve --model m --x 1",
+            "serve --model m --blend b.json",
+            "serve --addr 127.0.0.1:1",
         ] {
             assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
         }

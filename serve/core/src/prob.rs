@@ -1,7 +1,7 @@
 //! Probability helpers, numerically identical to `jev_eval.calibrate` and `jev_eval.blend`.
 
 /// Floor applied before taking logs, as `jev_eval.metrics.EPS`.
-const EPS: f64 = 1e-12;
+pub(crate) const EPS: f64 = 1e-12;
 
 /// Largest allowed deviation of a distribution's sum from 1 (`jev_eval.parity.SUM_TOL`).
 pub const SUM_TOL: f64 = 1e-6;

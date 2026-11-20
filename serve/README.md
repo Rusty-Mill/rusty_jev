@@ -5,12 +5,14 @@ readout directory unchanged and answers typed decision questions over HTTP.
 
 ```
 serve/
-  core/   jev-core: Question, Kind, temperature, text-order scoring, Scorer port. No I/O.
-  jev/    jev binary: candle readout adapter, HTTP adapter (axum), predict CLI.
+  core/   jev-core: Question, Kind, temperature, text-order scoring, letter prompts and
+          all-orders averaging, log-linear Blend, Scorer port. No I/O.
+  jev/    jev binary: candle readout adapter, 35B adapter (OpenAI-compatible server),
+          blend.json loader, HTTP adapter (axum), predict CLI.
 ```
 
-Status: an unaccepted serving slice. It serves the readout alone, not the M2b blend
-with the 35B, and parity on the reviewed items is not yet recorded.
+Status: an unaccepted serving slice. It serves either the readout alone (`--model DIR`)
+or the readout x 35B blend (`--blend FILE`, see below).
 
 The binary is standalone (no Python, no ONNX runtime) but not pure Rust: the tokenizer's
 regex backend, `onig_sys`, compiles C, so a build needs a C compiler.
@@ -56,7 +58,26 @@ artifact files (sha256 over `path\tsha256(file)` lines for `readout.json`,
 first 12 hex digits are part of the model name in every reply, so editing the run
 directory afterwards cannot silently change what is served.
 
-## Parity with the Python readout
+## Blend (readout x 35B)
+
+The M2b model is a log-linear blend `p ∝ readout^a · 35B^b` of the untempered readout and
+the 35B letter scorer averaged over option orders. Fit the weights on held-out items and
+write the artifact, then serve it:
+
+```sh
+jev-fit-blend --readout RUN_DIR --items data/decisions-v4/val.jsonl \
+  --base-url http://LLM_HOST:8080/v1 --model qwen3.6-35b-a3b --out runs/m3-blend/blend.json
+./target/release/jev serve --blend runs/m3-blend/blend.json
+```
+
+`blend.json` holds the full-precision weights, the readout directory and its artifact
+digest (loading fails if the readout changed), the server settings and the explicit
+option-order table for 2–26 options, so both languages send the same prompts in the same
+sequence. A blend scores at most 26 options (one letter each); more is a 422. Each
+question costs up to 24 server calls (every order for up to 4 options, 24 sampled orders
+above). The 35B is named by URL and model only, not pinned by content.
+
+## Parity with the Python readout and blend
 
 Served predictions must match the evaluated ones. `jev predict` scores an eval items
 file; `jev-parity` (eval/) scores the same file in PyTorch and compares:
@@ -64,14 +85,20 @@ file; `jev-parity` (eval/) scores the same file in PyTorch and compares:
 ```sh
 ./target/release/jev predict --model RUN_DIR --items data/decisions-v4/reviewed.jsonl > rust.jsonl
 jev-parity --model RUN_DIR --items data/decisions-v4/reviewed.jsonl --rust rust.jsonl
+# blend: the same with --blend FILE on both sides
 ```
 
 `jev predict` writes a receipt line first: the git commit it was built from (`-dirty`
-if the tree had changes), the model digest, the items file's sha256 and the row count.
+if the tree had changes), the model kind and digest (readout artifact digest, or the
+blend.json sha256), the items file's sha256 and the row count.
 `jev-parity` refuses to compare unless both digests match the files it was given and the
 rows are exactly the items in file order. It then fails on any probability more than
 `--tol` (default 1e-4) apart or any changed top choice. Expect differences around 1e-5
 from float32 summation order.
+
+For a blend both sides call the 35B server, so server-side nondeterminism (llama-server
+logprobs can depend on the previous request) adds to the difference; against a
+deterministic stand-in server the blend matches to about 1e-5.
 
 Parity shows the two implementations agree on one model and one item file. It is not
 evidence about model quality, the choice of model, or whether the item set is the right
