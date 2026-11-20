@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::prob::{EPS, softmax};
+use crate::prob::{EPS, check_distribution, softmax};
 use crate::{Question, ScoreError, Scorer};
 
 /// Blend one question's component distributions with the given weights.
@@ -69,11 +69,13 @@ impl Scorer for Blend {
             .map(|(s, _)| s.score(question))
             .collect::<Result<Vec<_>, _>>()?;
         let k = question.options().len();
-        if let Some(bad) = components.iter().find(|p| p.len() != k) {
-            return Err(ScoreError(format!(
-                "component returned {} values for {k} options",
-                bad.len()
-            )));
+        for ((scorer, _), p) in self.parts.iter().zip(&components) {
+            check_distribution(p, k).map_err(|e| {
+                ScoreError(format!(
+                    "component {} broke the probability contract: {e}",
+                    scorer.name()
+                ))
+            })?;
         }
         let weights: Vec<f64> = self.parts.iter().map(|(_, w)| *w).collect();
         Ok(log_linear(&components, &weights))
@@ -142,12 +144,20 @@ mod tests {
         assert!(Blend::new(vec![]).is_err());
         assert!(Blend::new(vec![(Arc::new(Fixed("r", vec![0.5, 0.5], 255)), f64::NAN)]).is_err());
         let short = Blend::new(vec![(Arc::new(Fixed("r", vec![1.0], 255)), 1.0)]).expect("valid");
+        let err = short.score(&q()).unwrap_err().0;
         assert!(
-            short
-                .score(&q())
-                .unwrap_err()
-                .0
-                .contains("1 values for 2 options")
+            err.contains("component r broke the probability contract: 1 probabilities"),
+            "{err}"
         );
+        for bad in [vec![f64::NAN, 1.0], vec![-0.2, 1.2], vec![0.7, 0.7]] {
+            let blend = Blend::new(vec![(Arc::new(Fixed("r", bad, 255)), 1.0)]).expect("valid");
+            assert!(
+                blend
+                    .score(&q())
+                    .unwrap_err()
+                    .0
+                    .contains("component r broke")
+            );
+        }
     }
 }

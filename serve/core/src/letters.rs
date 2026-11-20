@@ -61,25 +61,101 @@ pub fn letter_mass(top: &[(String, f64)], k: usize, floor: f64) -> Vec<f64> {
 pub struct Orderings(BTreeMap<usize, Vec<Vec<usize>>>);
 
 impl Orderings {
-    /// Validates that every entry is a non-empty list of permutations of `0..k`.
-    pub fn new(table: BTreeMap<usize, Vec<Vec<usize>>>) -> Result<Self, String> {
+    /// Validates `table` against the contract of `orders.orderings(k, cap, seed)`:
+    ///
+    /// - one entry for every option count 2..=26, nothing else;
+    /// - when `k! <= cap`, exactly every permutation in lexicographic order;
+    /// - otherwise exactly `max(cap, k)` distinct permutations, the first `k` being the
+    ///   cyclic rotations in order.
+    ///
+    /// The seeded sample after the rotations cannot be regenerated here (it comes from
+    /// Python's `random`); the blend file's digest pins it, and the Python loader checks it.
+    pub fn new(table: BTreeMap<usize, Vec<Vec<usize>>>, cap: usize) -> Result<Self, String> {
+        if cap == 0 {
+            return Err("order cap must be positive".into());
+        }
+        let keys: Vec<usize> = table.keys().copied().collect();
+        if keys != (2..=MAX_LETTER_OPTIONS).collect::<Vec<_>>() {
+            return Err(format!(
+                "orderings must cover exactly 2..={MAX_LETTER_OPTIONS} options, got {keys:?}"
+            ));
+        }
         for (&k, perms) in &table {
-            if perms.is_empty() {
-                return Err(format!("no orderings for {k} options"));
-            }
-            for perm in perms {
-                let mut sorted = perm.clone();
-                sorted.sort_unstable();
-                if sorted != (0..k).collect::<Vec<_>>() {
-                    return Err(format!("{perm:?} is not a permutation of 0..{k}"));
-                }
-            }
+            check_orders(k, perms, cap).map_err(|e| format!("{k} options: {e}"))?;
         }
         Ok(Self(table))
     }
 
     pub fn get(&self, k: usize) -> Option<&[Vec<usize>]> {
         self.0.get(&k).map(Vec::as_slice)
+    }
+}
+
+fn check_orders(k: usize, perms: &[Vec<usize>], cap: usize) -> Result<(), String> {
+    let identity: Vec<usize> = (0..k).collect();
+    for perm in perms {
+        let mut sorted = perm.clone();
+        sorted.sort_unstable();
+        if sorted != identity {
+            return Err(format!("{perm:?} is not a permutation of 0..{k}"));
+        }
+    }
+    let mut unique = perms.to_vec();
+    unique.sort();
+    unique.dedup();
+    if unique.len() != perms.len() {
+        return Err("repeated orderings".into());
+    }
+    if factorial_at_most(k, cap) {
+        return if perms == lexicographic_permutations(k).as_slice() {
+            Ok(())
+        } else {
+            Err("expected every permutation in lexicographic order".into())
+        };
+    }
+    if perms.len() != cap.max(k) {
+        return Err(format!(
+            "expected {} orderings, got {}",
+            cap.max(k),
+            perms.len()
+        ));
+    }
+    let rotations: Vec<Vec<usize>> = (0..k)
+        .map(|r| (0..k).map(|i| (i + r) % k).collect())
+        .collect();
+    if perms[..k] != rotations[..] {
+        return Err("the first orderings must be the cyclic rotations".into());
+    }
+    Ok(())
+}
+
+/// Whether `k! <= cap`, without overflow.
+fn factorial_at_most(k: usize, cap: usize) -> bool {
+    let mut f: usize = 1;
+    for i in 2..=k {
+        f = f.saturating_mul(i);
+        if f > cap {
+            return false;
+        }
+    }
+    true
+}
+
+/// All permutations of `0..k` in lexicographic order, as `itertools.permutations(range(k))`.
+fn lexicographic_permutations(k: usize) -> Vec<Vec<usize>> {
+    let mut perm: Vec<usize> = (0..k).collect();
+    let mut out = vec![perm.clone()];
+    loop {
+        let Some(i) = (1..perm.len()).rev().find(|&i| perm[i - 1] < perm[i]) else {
+            return out;
+        };
+        let j = (i..perm.len())
+            .rev()
+            .find(|&j| perm[j] > perm[i - 1])
+            .unwrap_or(i);
+        perm.swap(i - 1, j);
+        perm[i..].reverse();
+        out.push(perm.clone());
     }
 }
 
@@ -165,14 +241,84 @@ mod tests {
         assert!(floored.iter().all(|x| (x - 1.0 / 3.0).abs() < 1e-12));
     }
 
+    /// A valid table for cap 6 (as `orderings(k, 6, seed)`), with the tail after the
+    /// rotations filled deterministically.
+    fn full_table() -> BTreeMap<usize, Vec<Vec<usize>>> {
+        (2..=MAX_LETTER_OPTIONS)
+            .map(|k| {
+                if factorial_at_most(k, 6) {
+                    return (k, lexicographic_permutations(k));
+                }
+                let mut perms: Vec<Vec<usize>> = (0..k)
+                    .map(|r| (0..k).map(|i| (i + r) % k).collect())
+                    .collect();
+                let mut reversed: Vec<usize> = (0..k).rev().collect();
+                while perms.len() < 6 {
+                    if !perms.contains(&reversed) {
+                        perms.push(reversed.clone());
+                    }
+                    reversed.rotate_left(1);
+                }
+                (k, perms)
+            })
+            .collect()
+    }
+
     fn table(k: usize, perms: Vec<Vec<usize>>) -> Orderings {
-        Orderings::new(BTreeMap::from([(k, perms)])).expect("valid table")
+        let mut t = full_table();
+        t.insert(k, perms);
+        Orderings::new(t, 6).expect("valid table")
     }
 
     #[test]
-    fn orderings_reject_non_permutations() {
-        assert!(Orderings::new(BTreeMap::from([(2, vec![vec![0, 0]])])).is_err());
-        assert!(Orderings::new(BTreeMap::from([(2, vec![])])).is_err());
+    fn lexicographic_permutations_match_itertools() {
+        assert_eq!(
+            lexicographic_permutations(3),
+            vec![
+                vec![0, 1, 2],
+                vec![0, 2, 1],
+                vec![1, 0, 2],
+                vec![1, 2, 0],
+                vec![2, 0, 1],
+                vec![2, 1, 0]
+            ]
+        );
+        assert_eq!(lexicographic_permutations(4).len(), 24);
+    }
+
+    #[test]
+    fn a_complete_table_is_accepted() {
+        assert!(Orderings::new(full_table(), 6).is_ok());
+    }
+
+    #[test]
+    fn orderings_enforce_the_python_contract() {
+        let bad = |k: usize, perms: Vec<Vec<usize>>| {
+            let mut t = full_table();
+            t.insert(k, perms);
+            Orderings::new(t, 6).unwrap_err()
+        };
+        assert!(bad(2, vec![vec![0, 0], vec![1, 0]]).contains("not a permutation"));
+        assert!(bad(2, vec![vec![1, 0], vec![0, 1]]).contains("lexicographic"));
+        assert!(bad(2, vec![vec![0, 1]]).contains("lexicographic"));
+        assert!(bad(4, vec![vec![0, 1, 2, 3]; 6]).contains("repeated"));
+        let mut short = full_table()[&4].clone();
+        short.pop();
+        assert!(bad(4, short).contains("expected 6 orderings"));
+        let mut swapped = full_table()[&4].clone();
+        swapped.swap(0, 5);
+        assert!(bad(4, swapped).contains("cyclic rotations"));
+        let mut missing = full_table();
+        missing.remove(&26);
+        assert!(
+            Orderings::new(missing, 6)
+                .unwrap_err()
+                .contains("exactly 2..=26")
+        );
+        let mut extra = full_table();
+        extra.insert(27, vec![]);
+        assert!(Orderings::new(extra, 6).is_err());
+        assert!(Orderings::new(full_table(), 0).is_err());
     }
 
     /// Prefers whichever option is shown first, by a lot: a pure position bias.
@@ -184,14 +330,14 @@ mod tests {
 
     #[test]
     fn averaging_over_all_orders_cancels_position_bias() {
-        let orders = table(3, vec![vec![0, 1, 2], vec![1, 2, 0], vec![2, 0, 1]]);
+        let orders = table(3, lexicographic_permutations(3));
         let p = all_orders_average(&q("s", &["c", "a", "b"]), &orders, first_wins).expect("scores");
         assert!(p.iter().all(|x| (x - 1.0 / 3.0).abs() < 1e-12), "{p:?}");
     }
 
     #[test]
     fn prompts_follow_the_table_in_text_order_for_any_shuffle() {
-        let orders = table(2, vec![vec![1, 0]]);
+        let orders = table(2, lexicographic_permutations(2));
         for options in [["b", "a"], ["a", "b"]] {
             let mut seen = Vec::new();
             let p = all_orders_average(&q("s", &options), &orders, |shown| {
@@ -199,16 +345,19 @@ mod tests {
                 Ok(vec![0.8, 0.2])
             })
             .expect("scores");
-            assert_eq!(seen, vec![vec!["b".to_string(), "a".to_string()]]);
-            let b = options.iter().position(|o| *o == "b").expect("b present");
-            assert!((p[b] - 0.8).abs() < 1e-12);
+            let ab = vec!["a".to_string(), "b".to_string()];
+            let ba = vec!["b".to_string(), "a".to_string()];
+            assert_eq!(seen, vec![ab, ba]);
+            assert!(p.iter().all(|x| (x - 0.5).abs() < 1e-12), "{p:?}");
         }
     }
 
     #[test]
     fn missing_arity_is_an_error() {
-        let orders = table(3, vec![vec![0, 1, 2]]);
-        let err = all_orders_average(&q("s", &["a", "b"]), &orders, first_wins).unwrap_err();
-        assert!(err.0.contains("2 options"));
+        let orders = table(3, lexicographic_permutations(3));
+        let many: Vec<String> = (0..27).map(|i| format!("o{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let err = all_orders_average(&q("s", &many), &orders, first_wins).unwrap_err();
+        assert!(err.0.contains("27 options"));
     }
 }

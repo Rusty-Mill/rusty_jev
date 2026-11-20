@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 
 from jev_eval.blend import LogLinearBlend
-from jev_eval.io import load_items
+from jev_eval.io import parse_items
 from jev_eval.llm import LETTERS
 from jev_eval.metrics import nll
 from jev_eval.orders import orderings
@@ -34,6 +34,11 @@ from jev_eval.parity import artifact_digest, sha256_hex
 from jev_eval.server import ServerConfig, ServerLetterLogprob
 
 FORMAT = "jev-blend/1"
+# Bounds every loader enforces; `serve/jev/src/blend_file.rs` uses the same.
+MAX_TIMEOUT_S = 600.0
+MAX_TOP_LOGPROBS = 20
+MAX_STATE_CHARS = 100_000
+MAX_FLOOR = 1e-2
 
 
 def order_table(cap: int, seed: int) -> dict[str, list[list[int]]]:
@@ -71,28 +76,47 @@ def server_config(section: dict[str, Any]) -> ServerConfig:
         order_cap=int(section["order_cap"]),
         order_seed=int(section["order_seed"]),
     )
+    if not 0 < cfg.timeout_s <= MAX_TIMEOUT_S:
+        raise ValueError(f"server.timeout_s must be in (0, {MAX_TIMEOUT_S}], got {cfg.timeout_s}")
+    if not 1 <= cfg.top_logprobs <= MAX_TOP_LOGPROBS:
+        raise ValueError(f"server.top_logprobs must be in 1..{MAX_TOP_LOGPROBS}, got {cfg.top_logprobs}")
+    if not 1 <= cfg.max_state_chars <= MAX_STATE_CHARS:
+        raise ValueError(f"server.max_state_chars must be in 1..{MAX_STATE_CHARS}, got {cfg.max_state_chars}")
+    if not 0 < cfg.floor <= MAX_FLOOR:
+        raise ValueError(f"server.floor must be in (0, {MAX_FLOOR}], got {cfg.floor}")
+    if cfg.order_cap < 1:
+        raise ValueError("server.order_cap must be positive")
     if section["orderings"] != order_table(cfg.order_cap, cfg.order_seed):
         raise ValueError("blend orderings do not match orders.orderings for its cap and seed")
     return cfg
 
 
-def load_blend(path: Path, threads: int = 8) -> LogLinearBlend:
-    """The blend `path` describes, with its readout untempered and digest-checked."""
+def load_blend(data: bytes, base_dir: Path, threads: int = 8) -> LogLinearBlend:
+    """The blend that the artifact bytes `data` describe (pass the bytes you hashed).
+
+    A relative readout dir is taken relative to `base_dir`. The readout's artifact digest
+    is checked before and after loading, so the files loaded are the ones the blend pins.
+    """
     from jev_eval.readout import load_predictor  # needs the llm extra
 
-    spec = json.loads(path.read_text(encoding="utf-8"))
+    spec = json.loads(data.decode("utf-8"))
     if spec.get("format") != FORMAT:
-        raise ValueError(f"{path}: format {spec.get('format')!r}, expected {FORMAT!r}")
+        raise ValueError(f"format {spec.get('format')!r}, expected {FORMAT!r}")
+    weights = [float(w) for w in spec["weights"]]
+    if len(weights) != 2:
+        raise ValueError(f"expected weights [readout, server], got {weights}")
     readout_dir = Path(spec["readout"]["dir"])
     if not readout_dir.is_absolute():
-        readout_dir = path.parent / readout_dir
-    digest = artifact_digest(readout_dir)
-    if digest != spec["readout"]["digest"]:
-        raise ValueError(f"readout {readout_dir} has digest {digest}, but the blend was fitted on {spec['readout']['digest']}")
+        readout_dir = base_dir / readout_dir
+    expected = spec["readout"]["digest"]
+    if (digest := artifact_digest(readout_dir)) != expected:
+        raise ValueError(f"readout {readout_dir} has digest {digest}, but the blend was fitted on {expected}")
     readout = load_predictor(readout_dir, threads=threads)
+    if artifact_digest(readout_dir) != expected:
+        raise ValueError(f"readout {readout_dir} changed while loading")
     readout.temperature = 1.0  # the blend weights absorb the temperature
     server = ServerLetterLogprob(server_config(spec["server"]))
-    return LogLinearBlend([readout, server], [float(w) for w in spec["weights"]])
+    return LogLinearBlend([readout, server], weights)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -112,7 +136,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     readout = load_predictor(args.readout, threads=args.threads)
     readout.temperature = 1.0
     cfg = ServerConfig(base_url=args.base_url, model=args.model, orders="all", order_cap=args.order_cap, order_seed=args.order_seed)
-    items = load_items(args.items)
+    items_bytes = args.items.read_bytes()
+    items = parse_items(items_bytes.decode("utf-8"), str(args.items))
     blend = LogLinearBlend.fit([readout, ServerLetterLogprob(cfg)], items)
     targets = [np.asarray(i.target, dtype=np.float64) for i in items]
     val_nll = nll([blend.predict(i) for i in items], targets)  # server answers are memoised
@@ -123,7 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "server": server_section(cfg),
         "fitted_on": {
             "items_file": str(args.items),
-            "items_sha256": sha256_hex(args.items.read_bytes()),
+            "items_sha256": sha256_hex(items_bytes),
             "items": len(items),
             "nll": val_nll,
         },

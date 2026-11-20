@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -27,8 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
-from jev_eval.io import load_items
-from jev_eval.metrics import Vec, nll
+from jev_eval.io import parse_items
+from jev_eval.metrics import Vec, check_distribution, nll
 from jev_eval.schema import Item
 
 # Must match `ARTIFACTS` in serve/jev/src/readout.rs.
@@ -39,21 +40,6 @@ ARTIFACTS = (
     "encoder/model.safetensors",
     "encoder/tokenizer.json",
 )
-
-
-# Largest allowed deviation of a distribution's sum from 1; `jev_core::SUM_TOL` matches.
-SUM_TOL = 1e-6
-
-
-def check_distribution(p: Vec, k: int) -> None:
-    """Raise unless `p` is `k` finite probabilities in [0, 1] summing to 1 within SUM_TOL."""
-    if p.shape != (k,):
-        raise ValueError(f"{p.shape[0] if p.ndim == 1 else p.shape} probabilities for {k} options")
-    bad = np.flatnonzero(~((p >= 0.0) & (p <= 1.0)))  # NaN fails both comparisons
-    if bad.size:
-        raise ValueError(f"probability {int(bad[0])} is {p[bad[0]]}, not in [0, 1]")
-    if abs(float(p.sum()) - 1.0) > SUM_TOL:
-        raise ValueError(f"probabilities sum to {float(p.sum())}, not 1 within {SUM_TOL:g}")
 
 
 def sha256_hex(data: bytes) -> str:
@@ -103,6 +89,29 @@ def check_binding(run: RustRun, items: Sequence[Item], model_digest: str, items_
             f"rust rows are not the items in file order: {len(run.ids)} rows for {len(expected)} items, "
             f"extra {extra}, missing {missing}"
         )
+
+
+REPO = Path(__file__).resolve().parents[3]
+
+
+def local_build() -> str:
+    """HEAD of this checkout; refuses a tree with uncommitted changes to tracked files."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(REPO), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    if git("status", "--porcelain", "--untracked-files=no"):
+        raise ValueError(f"{REPO} has uncommitted changes; parity needs a clean checkout")
+    return git("rev-parse", "HEAD")
+
+
+def check_build(receipt: dict[str, object], expected_commit: str) -> None:
+    """Refuse Rust output from a dirty, unknown or different build than this checkout."""
+    commit = str(receipt.get("git_commit"))
+    if commit.endswith("-dirty") or commit == "unknown":
+        raise ValueError(f"rust build {commit} is not a clean commit")
+    if commit != expected_commit:
+        raise ValueError(f"rust build {commit} is not this checkout's HEAD {expected_commit}")
 
 
 @dataclass(frozen=True)
@@ -163,25 +172,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=8)
     args = ap.parse_args(argv)
 
-    items = load_items(args.items)
+    items_bytes = args.items.read_bytes()
+    items = parse_items(items_bytes.decode("utf-8"), str(args.items))
     run = load_rust(args.rust)
+    commit = local_build()
+    check_build(run.receipt, commit)
     kind = "blend" if args.blend else "readout"
     if run.receipt.get("model_kind") != kind:
         raise ValueError(f"rust scored a {run.receipt.get('model_kind')}, but --{'blend' if args.blend else 'model'} was given")
-    model_digest = sha256_hex(args.blend.read_bytes()) if args.blend else artifact_digest(args.model)
-    items_sha256 = sha256_hex(args.items.read_bytes())
+    blend_bytes = args.blend.read_bytes() if args.blend else b""
+    model_digest = sha256_hex(blend_bytes) if args.blend else artifact_digest(args.model)
+    items_sha256 = sha256_hex(items_bytes)
     check_binding(run, items, model_digest, items_sha256)
 
     if args.blend:
         from jev_eval.blend_file import load_blend
 
-        predictor = load_blend(args.blend, threads=args.threads)
+        predictor = load_blend(blend_bytes, args.blend.parent, threads=args.threads)
     else:
         from jev_eval.readout import load_predictor  # needs the llm extra
 
         predictor = load_predictor(args.model, threads=args.threads)
+        if artifact_digest(args.model) != model_digest:
+            raise ValueError(f"readout {args.model} changed while loading")
     report = compare(items, predictor.predict, run.probs)
-    print(f"rust build {run.receipt.get('git_commit')} (jev {run.receipt.get('jev_version')})")
+    print(f"rust build {run.receipt.get('git_commit')} (jev {run.receipt.get('jev_version')}), matches this checkout")
     print(f"model digest {model_digest}")
     print(f"items sha256 {items_sha256}")
     print("\n".join(report.lines()))

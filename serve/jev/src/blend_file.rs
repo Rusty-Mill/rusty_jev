@@ -6,6 +6,7 @@
 //! weights are not pinned.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,8 +55,18 @@ pub struct LoadedBlend {
     pub digest: String,
 }
 
+/// Bounds every loader enforces (`jev_eval.blend_file` uses the same).
+const MAX_TIMEOUT_S: f64 = 600.0;
+const MAX_TOP_LOGPROBS: u32 = 20;
+const MAX_STATE_CHARS: usize = 100_000;
+const MAX_FLOOR: f64 = 1e-2;
+
 /// Load `path`; a relative readout `dir` is taken relative to the artifact's directory.
-pub fn load(path: &Path) -> Result<LoadedBlend> {
+///
+/// The blend sends each question's state, question and options to its 35B server, so
+/// `allow` must name that server's `host:port` exactly, and a plaintext (`http`) server
+/// must be on a loopback or private (RFC 1918) IP address.
+pub fn load(path: &Path, allow: &str) -> Result<LoadedBlend> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let file: BlendFile =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
@@ -80,6 +91,7 @@ pub fn load(path: &Path) -> Result<LoadedBlend> {
             file.readout.digest
         );
     }
+    check_destination(&file.server.base_url, allow)?;
     let server = ServerScorer::new(server_config(file.server)?);
     let [w_readout, w_server] = file.weights;
     let parts: Vec<(Arc<dyn Scorer>, f64)> =
@@ -93,13 +105,24 @@ pub fn load(path: &Path) -> Result<LoadedBlend> {
 
 fn server_config(s: ServerRef) -> Result<ServerConfig> {
     ensure!(
-        s.floor > 0.0 && s.floor < 1.0,
-        "server.floor must be in (0, 1), got {}",
+        s.floor > 0.0 && s.floor <= MAX_FLOOR,
+        "server.floor must be in (0, {MAX_FLOOR}], got {}",
         s.floor
     );
     ensure!(
-        s.timeout_s > 0.0 && s.timeout_s.is_finite(),
-        "server.timeout_s must be positive"
+        s.timeout_s > 0.0 && s.timeout_s <= MAX_TIMEOUT_S,
+        "server.timeout_s must be in (0, {MAX_TIMEOUT_S}], got {}",
+        s.timeout_s
+    );
+    ensure!(
+        (1..=MAX_TOP_LOGPROBS).contains(&s.top_logprobs),
+        "server.top_logprobs must be in 1..={MAX_TOP_LOGPROBS}, got {}",
+        s.top_logprobs
+    );
+    ensure!(
+        (1..=MAX_STATE_CHARS).contains(&s.max_state_chars),
+        "server.max_state_chars must be in 1..={MAX_STATE_CHARS}, got {}",
+        s.max_state_chars
     );
     let table = s
         .orderings
@@ -110,7 +133,7 @@ fn server_config(s: ServerRef) -> Result<ServerConfig> {
                 .with_context(|| format!("orderings key {k:?} is not a number"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let orderings = Orderings::new(table)
+    let orderings = Orderings::new(table, s.order_cap)
         .map_err(anyhow::Error::msg)
         .context("server.orderings")?;
     Ok(ServerConfig {
@@ -123,4 +146,65 @@ fn server_config(s: ServerRef) -> Result<ServerConfig> {
         orderings,
         tag: format!("perm{}", s.order_cap),
     })
+}
+
+/// Refuse a server that is not the explicitly allowed `host:port`, or that would carry
+/// questions in plaintext beyond loopback or a private network.
+fn check_destination(base_url: &str, allow: &str) -> Result<()> {
+    let (scheme, rest) = base_url
+        .split_once("://")
+        .with_context(|| format!("server.base_url {base_url:?} has no scheme"))?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    ensure!(
+        authority == allow,
+        "the blend sends questions to {authority}, but --llm-allow is {allow:?}; allow that host:port explicitly"
+    );
+    match scheme {
+        "https" => Ok(()),
+        "http" => {
+            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let private = match host.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+                Ok(IpAddr::V6(ip)) => ip.is_loopback(),
+                Err(_) => false,
+            };
+            ensure!(
+                private,
+                "plaintext http is only allowed to a loopback or private IP address, not {host}"
+            );
+            Ok(())
+        }
+        other => bail!("server.base_url scheme {other:?} is not http or https"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_must_be_allowed_exactly() {
+        assert!(check_destination("http://192.168.10.104:8080/v1", "192.168.10.104:8080").is_ok());
+        assert!(check_destination("http://127.0.0.1:8080/v1", "127.0.0.1:8080").is_ok());
+        assert!(check_destination("http://[::1]:8080/v1", "[::1]:8080").is_ok());
+        let err =
+            check_destination("http://192.168.10.104:8080/v1", "192.168.10.104:9000").unwrap_err();
+        assert!(err.to_string().contains("--llm-allow"));
+    }
+
+    #[test]
+    fn plaintext_only_to_loopback_or_private_ips() {
+        for url in [
+            "http://8.8.8.8:80/v1",
+            "http://llm.example.com:80/v1",
+            "http://localhost:8080/v1",
+        ] {
+            let allow = url.trim_start_matches("http://").trim_end_matches("/v1");
+            assert!(check_destination(url, allow).is_err(), "{url}");
+        }
+        assert!(check_destination("https://llm.example.com/v1", "llm.example.com").is_ok());
+        assert!(check_destination("ftp://10.0.0.1/v1", "10.0.0.1").is_err());
+        assert!(check_destination("10.0.0.1/v1", "10.0.0.1").is_err());
+    }
 }

@@ -67,13 +67,20 @@ write the artifact, then serve it:
 ```sh
 jev-fit-blend --readout RUN_DIR --items data/decisions-v4/val.jsonl \
   --base-url http://LLM_HOST:8080/v1 --model qwen3.6-35b-a3b --out runs/m3-blend/blend.json
-./target/release/jev serve --blend runs/m3-blend/blend.json
+./target/release/jev serve --blend runs/m3-blend/blend.json --llm-allow LLM_HOST:8080
 ```
 
 `blend.json` holds the full-precision weights, the readout directory and its artifact
 digest (loading fails if the readout changed), the server settings and the explicit
 option-order table for 2–26 options, so both languages send the same prompts in the same
-sequence. A blend scores at most 26 options (one letter each); more is a 422. Each
+sequence. A blend scores at most 26 options (one letter each); more is a 422.
+
+**Data boundary.** A blend sends each question's state, question and options to its 35B
+server. The binary refuses to load a blend unless `--llm-allow` names that server's
+`host:port` exactly, and plaintext `http` is accepted only to a loopback or private
+(RFC 1918) IP. Loaders in both languages bound the server settings (timeout ≤ 600 s,
+`top_logprobs` 1–20, `floor` ≤ 0.01) and check the option-order table against the
+`orders.orderings` contract; each component's distribution is checked before blending. Each
 question costs up to 24 server calls (every order for up to 4 options, 24 sampled orders
 above). The 35B is named by URL and model only, not pinned by content.
 
@@ -91,8 +98,9 @@ jev-parity --model RUN_DIR --items data/decisions-v4/reviewed.jsonl --rust rust.
 `jev predict` writes a receipt line first: the git commit it was built from (`-dirty`
 if the tree had changes), the model kind and digest (readout artifact digest, or the
 blend.json sha256), the items file's sha256 and the row count.
-`jev-parity` refuses to compare unless both digests match the files it was given and the
-rows are exactly the items in file order. It then fails on any probability more than
+`jev-parity` refuses to compare unless the Rust build is a clean commit equal to its own
+checkout's HEAD (also clean), both digests match the bytes it parses, and the rows are
+exactly the items in file order. It then fails on any probability more than
 `--tol` (default 1e-4) apart or any changed top choice. Expect differences around 1e-5
 from float32 summation order.
 

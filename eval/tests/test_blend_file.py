@@ -27,3 +27,22 @@ def test_tampered_order_table_is_refused() -> None:
     section["orderings"]["2"] = [[1, 0]]
     with pytest.raises(ValueError, match="do not match"):
         server_config(section)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("timeout_s", 0.0, "timeout_s"),
+        ("timeout_s", 601.0, "timeout_s"),
+        ("top_logprobs", 0, "top_logprobs"),
+        ("top_logprobs", 21, "top_logprobs"),
+        ("max_state_chars", 0, "max_state_chars"),
+        ("floor", 0.0, "floor"),
+        ("floor", 0.5, "floor"),
+    ],
+)
+def test_out_of_range_server_settings_are_refused(field: str, value: float, match: str) -> None:
+    section = server_section(ServerConfig(orders="all"))
+    section[field] = value
+    with pytest.raises(ValueError, match=match):
+        server_config(section)

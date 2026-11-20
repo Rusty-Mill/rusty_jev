@@ -14,6 +14,20 @@ from numpy.typing import NDArray
 Vec = NDArray[np.float64]
 EPS = 1e-12
 
+# Largest allowed deviation of a distribution's sum from 1; `jev_core::SUM_TOL` matches.
+SUM_TOL = 1e-6
+
+
+def check_distribution(p: Vec, k: int) -> None:
+    """Raise unless `p` is `k` finite probabilities in [0, 1] summing to 1 within SUM_TOL."""
+    if p.shape != (k,):
+        raise ValueError(f"{p.shape[0] if p.ndim == 1 else p.shape} probabilities for {k} options")
+    bad = np.flatnonzero(~((p >= 0.0) & (p <= 1.0)))  # NaN fails both comparisons
+    if bad.size:
+        raise ValueError(f"probability {int(bad[0])} is {p[bad[0]]}, not in [0, 1]")
+    if abs(float(p.sum()) - 1.0) > SUM_TOL:
+        raise ValueError(f"probabilities sum to {float(p.sum())}, not 1 within {SUM_TOL:g}")
+
 
 def _check(preds: Sequence[Vec], targets: Sequence[Vec]) -> None:
     if len(preds) != len(targets) or not preds:

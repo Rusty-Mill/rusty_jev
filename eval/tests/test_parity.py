@@ -107,3 +107,12 @@ def test_artifact_digest_matches_the_rust_manifest(tmp_path: Path) -> None:
     manifest = "".join(f"{rel}\t{sha256_hex(rel.encode())}\n" for rel in ARTIFACTS)
     assert artifact_digest(tmp_path) == sha256_hex(manifest.encode())
     assert sha256_hex(b"x") == "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+
+
+def test_build_identity_must_be_this_clean_checkout() -> None:
+    from jev_eval.parity import check_build
+
+    check_build({"git_commit": "abc"}, "abc")
+    for commit, match in [("abc-dirty", "not a clean commit"), ("unknown", "not a clean commit"), ("def", "not this checkout")]:
+        with pytest.raises(ValueError, match=match):
+            check_build({"git_commit": commit}, "abc")

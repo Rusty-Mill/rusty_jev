@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::http::ScoreRequest;
 use crate::readout::Readout;
 
-const USAGE: &str = "usage:\n  jev serve (--model DIR | --blend FILE) [--addr HOST:PORT]\n  jev predict (--model DIR | --blend FILE) --items FILE.jsonl";
+const USAGE: &str = "usage:\n  jev serve (--model DIR | --blend FILE --llm-allow HOST:PORT) [--addr HOST:PORT]\n  jev predict (--model DIR | --blend FILE --llm-allow HOST:PORT) --items FILE.jsonl";
 const DEFAULT_ADDR: &str = "127.0.0.1:8090";
 /// Requests scored concurrently; more get 503. Each scoring already uses every core, so
 /// a larger bound adds memory and latency, not throughput.
@@ -32,7 +32,8 @@ const MAX_IN_FLIGHT: usize = 2;
 #[derive(Debug, PartialEq)]
 enum Source {
     Readout(PathBuf),
-    Blend(PathBuf),
+    /// A blend artifact and the `host:port` its 35B server is allowed to be.
+    Blend(PathBuf, String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -55,6 +56,7 @@ fn parse(args: &[String]) -> Result<Command> {
     };
     let mut model = None;
     let mut blend = None;
+    let mut llm_allow = None;
     let mut addr = None;
     let mut items = None;
     let mut it = rest.iter();
@@ -62,6 +64,7 @@ fn parse(args: &[String]) -> Result<Command> {
         let slot = match flag.as_str() {
             "--model" => &mut model,
             "--blend" => &mut blend,
+            "--llm-allow" => &mut llm_allow,
             "--addr" => &mut addr,
             "--items" => &mut items,
             other => bail!("unknown flag {other}"),
@@ -71,9 +74,11 @@ fn parse(args: &[String]) -> Result<Command> {
         };
         *slot = Some(value.clone());
     }
-    let source = match (model, blend) {
-        (Some(dir), None) => Source::Readout(dir.into()),
-        (None, Some(file)) => Source::Blend(file.into()),
+    let source = match (model, blend, llm_allow) {
+        (Some(dir), None, None) => Source::Readout(dir.into()),
+        (None, Some(file), Some(allow)) => Source::Blend(file.into(), allow),
+        (None, Some(_), None) => bail!("--blend needs --llm-allow HOST:PORT naming its 35B server"),
+        (Some(_), None, Some(_)) => bail!("--llm-allow only applies to --blend"),
         _ => bail!("give exactly one of --model or --blend"),
     };
     match cmd.as_str() {
@@ -98,8 +103,8 @@ fn load(source: &Source) -> Result<(Arc<dyn Scorer>, String)> {
             let digest = readout.digest().to_string();
             Ok((Arc::new(readout), digest))
         }
-        Source::Blend(file) => {
-            let loaded = blend_file::load(file)?;
+        Source::Blend(file, allow) => {
+            let loaded = blend_file::load(file, allow)?;
             Ok((Arc::new(loaded.blend), loaded.digest))
         }
     }
@@ -199,10 +204,10 @@ fn predict(source: &Source, items: PathBuf) -> Result<()> {
         git_commit: env!("JEV_GIT_COMMIT"),
         model_kind: match source {
             Source::Readout(_) => "readout",
-            Source::Blend(_) => "blend",
+            Source::Blend(..) => "blend",
         },
         model_path: match source {
-            Source::Readout(p) | Source::Blend(p) => p.display().to_string(),
+            Source::Readout(p) | Source::Blend(p, _) => p.display().to_string(),
         },
         model_name: scorer.name(),
         model_digest: &model_digest,
@@ -249,9 +254,12 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(&args("predict --blend b.json --items t.jsonl")).expect("parses"),
+            parse(&args(
+                "predict --blend b.json --llm-allow 10.0.0.1:8080 --items t.jsonl"
+            ))
+            .expect("parses"),
             Command::Predict {
-                source: Source::Blend("b.json".into()),
+                source: Source::Blend("b.json".into(), "10.0.0.1:8080".into()),
                 items: "t.jsonl".into()
             }
         );
@@ -277,6 +285,8 @@ mod tests {
             "serve --model",
             "serve --model m --x 1",
             "serve --model m --blend b.json",
+            "serve --blend b.json",
+            "serve --model m --llm-allow 10.0.0.1:8080",
             "serve --addr 127.0.0.1:1",
         ] {
             assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
