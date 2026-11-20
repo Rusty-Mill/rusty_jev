@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -41,9 +42,34 @@ def sha256_hex(data: bytes) -> str:
 
 
 def consumed_files(model_dir: Path) -> list[str]:
-    """`/`-separated relative paths of every file the readout consumes, sorted."""
-    encoder = sorted(p.relative_to(model_dir).as_posix() for p in (model_dir / "encoder").rglob("*") if p.is_file())
-    return sorted([*TOP_FILES, *encoder])
+    """`/`-separated relative paths of every file the readout consumes, sorted.
+
+    Same contract as `read_artifacts` in serve/jev/src/readout.rs: the top-level files and
+    everything under `encoder/` must be regular files or directories reached without
+    following a symlink. A symlink or special file anywhere in that set is refused.
+    """
+    for rel in TOP_FILES:
+        _require(model_dir / rel, stat.S_ISREG, "a regular file")
+    encoder = model_dir / "encoder"
+    _require(encoder, stat.S_ISDIR, "a directory")
+    found: list[str] = []
+    pending = [encoder]
+    while pending:
+        for path in pending.pop().iterdir():
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                found.append(path.relative_to(model_dir).as_posix())
+            else:
+                raise ValueError(f"{path} is a symlink or special file")
+    return sorted([*TOP_FILES, *found])
+
+
+def _require(path: Path, is_kind: Callable[[int], bool], what: str) -> None:
+    """Refuse `path` unless it is itself (not through a symlink) of the given kind."""
+    if not is_kind(path.lstat().st_mode):
+        raise ValueError(f"{path} is not {what}")
 
 
 def artifact_digest(model_dir: Path) -> str:

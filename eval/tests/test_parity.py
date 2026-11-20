@@ -1,4 +1,6 @@
 import json
+import os
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -161,3 +163,34 @@ def test_left_truncation_sidecar_is_refused_by_the_python_loader(tmp_path: Path)
     sidecar.write_text(json.dumps({**cfg, "truncation_side": "left"}), encoding="utf-8")
     with pytest.raises(ValueError, match="truncation_side is 'left'"):
         hf_tokenizer(str(tmp_path), 32)
+
+
+def _link_file(root: Path) -> None:
+    (root / "encoder/extra.json").symlink_to(root / "readout.json")
+
+
+def _link_dir(root: Path) -> None:
+    (root / "encoder/loop").symlink_to(root / "encoder")
+
+
+def _link_root(root: Path) -> None:
+    (root / "encoder").rename(root / "real")
+    (root / "encoder").symlink_to(root / "real")
+
+
+def _link_top(root: Path) -> None:
+    (root / "readout_head.pt").rename(root / "head")
+    (root / "readout_head.pt").symlink_to(root / "head")
+
+
+def _fifo(root: Path) -> None:
+    os.mkfifo(root / "encoder/pipe")
+
+
+@pytest.mark.parametrize("breaker", [_link_file, _link_dir, _link_root, _link_top, _fifo])
+def test_symlinks_and_special_files_are_refused(tmp_path: Path, breaker: Callable[[Path], None]) -> None:
+    """Same contract and cases as `symlinks_and_special_files_are_refused` in readout.rs."""
+    write_fixture(tmp_path)
+    breaker(tmp_path)
+    with pytest.raises(ValueError, match="symlink or special file|not a regular file|not a directory"):
+        artifact_digest(tmp_path)

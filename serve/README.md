@@ -58,6 +58,14 @@ over `path\tsha256(file)` lines in path order; other files in the run directory,
 name in every reply, so editing the run directory afterwards cannot silently change what
 is served.
 
+Both languages hold the artifact to one shape before reading it: the two top-level files
+must be regular files, `encoder/` a directory, and everything under it regular files or
+directories, none reached through a symlink. A symlink, FIFO or other special file is
+refused. The model directory is expected to be a trusted, immutable snapshot while it
+loads. In particular, `readout_head.pt` is parsed from its path (candle and torch both open
+`.pt` by path), and the before/after hash check catches a change but cannot prove which
+bytes the parser read in between.
+
 Tokenizer contract, shared by both languages: pairs are truncated state-first to the
 trained `max_len` on the right and padded on the right. A `tokenizer_config.json` asking
 for `truncation_side` or `padding_side` other than `right` is refused at load.

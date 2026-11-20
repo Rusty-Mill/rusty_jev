@@ -100,6 +100,8 @@ impl Readout {
         // candle's ModernBert expects.
         let vb = vb.rename_f(|k| k.strip_prefix("model.").unwrap_or(k).to_string());
         let encoder = ModernBert::load(vb, &config).context("building the encoder")?;
+        // candle parses `.pt` by path, so this relies on a trusted, immutable snapshot; the
+        // re-hash below catches a change but cannot prove which bytes the parser read.
         let head_path = dir.join("readout_head.pt");
         let head = load_head(&head_path, config.hidden_size, &device)?;
         ensure!(
@@ -269,36 +271,78 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Every file the readout consumes, keyed by `/`-separated path relative to `dir`:
 /// [`TOP_FILES`] and all files under `encoder/` (where transformers reads its sidecars).
 /// Other files in the run directory (checkpoints, logs) are not part of the model.
+/// Read every consumed file into memory, keyed by `/`-separated relative path.
+///
+/// Artifact contract (shared with `jev_eval.parity.consumed_files`): the top-level files and
+/// everything under `encoder/` must be regular files or directories reached without
+/// following a symlink; a symlink or special file anywhere in that set is refused.
 fn read_artifacts(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut files = BTreeMap::new();
     for rel in TOP_FILES {
-        files.insert(rel.to_string(), read(&dir.join(rel))?);
+        let path = dir.join(rel);
+        ensure!(
+            entry_kind(&path)? == Entry::File,
+            "{} is not a regular file",
+            path.display()
+        );
+        files.insert(rel.to_string(), read(&path)?);
     }
-    let mut pending = vec![dir.join("encoder")];
+    let encoder = dir.join("encoder");
+    ensure!(
+        entry_kind(&encoder)? == Entry::Dir,
+        "{} is not a directory",
+        encoder.display()
+    );
+    let mut pending = vec![encoder];
     while let Some(d) = pending.pop() {
         let entries = std::fs::read_dir(&d).with_context(|| format!("listing {}", d.display()))?;
         for entry in entries {
             let path = entry
                 .with_context(|| format!("listing {}", d.display()))?
                 .path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
+            match entry_kind(&path)? {
+                Entry::Dir => pending.push(path),
+                Entry::File => {
+                    files.insert(relative(dir, &path)?, read(&path)?);
+                }
+                Entry::Other => bail!("{} is a symlink or special file", path.display()),
             }
-            let rel = path
-                .strip_prefix(dir)
-                .with_context(|| format!("{} outside {}", path.display(), dir.display()))?;
-            let rel: Vec<String> = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            files.insert(rel.join("/"), read(&path)?);
         }
     }
     for rel in REQUIRED_ENCODER {
         ensure!(files.contains_key(rel), "{} has no {rel}", dir.display());
     }
     Ok(files)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    File,
+    Dir,
+    Other,
+}
+
+/// What `path` itself is, without following a final symlink.
+fn entry_kind(path: &Path) -> Result<Entry> {
+    let ft = std::fs::symlink_metadata(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .file_type();
+    Ok(match (ft.is_file(), ft.is_dir()) {
+        (true, _) => Entry::File,
+        (_, true) => Entry::Dir,
+        _ => Entry::Other,
+    })
+}
+
+fn relative(dir: &Path, path: &Path) -> Result<String> {
+    let rel = path
+        .strip_prefix(dir)
+        .with_context(|| format!("{} outside {}", path.display(), dir.display()))?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Ok(parts.join("/"))
 }
 
 /// The tokenizer contract both languages apply: pairs truncate the state (first segment)
@@ -407,15 +451,12 @@ mod tests {
 
     #[test]
     fn digest_covers_every_encoder_file_and_ignores_the_rest() {
-        let dir = std::env::temp_dir().join(format!("jev-digest-{}", std::process::id()));
+        let dir = fixture("digest");
         let write = |rel: &str, body: &str| {
             let path = dir.join(rel);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
             std::fs::write(path, body).expect("write");
         };
-        for rel in TOP_FILES.iter().chain(REQUIRED_ENCODER.iter()) {
-            write(rel, rel);
-        }
         write("checkpoint.pt", "training state");
         let digest = |dir: &Path| {
             let files = read_artifacts(dir).expect("reads");
@@ -436,6 +477,62 @@ mod tests {
         );
         assert_ne!(digest(&dir), with_sidecar);
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A fresh valid readout tree under the temp dir; `tag` keeps tests apart.
+    fn fixture(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jev-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for rel in TOP_FILES.iter().chain(REQUIRED_ENCODER.iter()) {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, rel).expect("write");
+        }
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_special_files_are_refused() {
+        use std::os::unix::fs::symlink;
+        type Breaker = fn(&Path);
+        let cases: [(&str, Breaker); 5] = [
+            ("link-file", |d| {
+                symlink(d.join("readout.json"), d.join("encoder/extra.json")).expect("link")
+            }),
+            ("link-dir", |d| {
+                symlink(d.join("encoder"), d.join("encoder/loop")).expect("link")
+            }),
+            ("link-root", |d| {
+                std::fs::rename(d.join("encoder"), d.join("real")).expect("mv");
+                symlink(d.join("real"), d.join("encoder")).expect("link")
+            }),
+            ("link-top", |d| {
+                std::fs::rename(d.join("readout_head.pt"), d.join("head")).expect("mv");
+                symlink(d.join("head"), d.join("readout_head.pt")).expect("link")
+            }),
+            ("fifo", |d| {
+                let ok = std::process::Command::new("mkfifo")
+                    .arg(d.join("encoder/pipe"))
+                    .status()
+                    .expect("mkfifo")
+                    .success();
+                assert!(ok, "mkfifo failed");
+            }),
+        ];
+        for (tag, breaker) in cases {
+            let dir = fixture(tag);
+            read_artifacts(&dir).expect("the clean fixture reads");
+            breaker(&dir);
+            let err = read_artifacts(&dir).expect_err(tag).to_string();
+            assert!(
+                err.contains("symlink")
+                    || err.contains("not a regular file")
+                    || err.contains("not a directory"),
+                "{tag}: {err}"
+            );
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
     }
 
     #[test]
