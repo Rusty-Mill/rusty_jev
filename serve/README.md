@@ -131,7 +131,7 @@ from float32 summation order.
 
 The letter scorer's implementation parity needs no live model: a deterministic fake
 server derives each logprob from the prompt it receives, Python records the results in
-`eval/tests/data/letter_replay.json`, and the Rust test suite replays the same rule against
+`eval/tests/fixtures/letter_replay.json`, and the Rust test suite replays the same rule against
 that file to 1e-12. A live 95-item run is a separate integration check.
 
 For a blend both sides call the 35B server, so server-side nondeterminism (llama-server

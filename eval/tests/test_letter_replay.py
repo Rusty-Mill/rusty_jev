@@ -2,7 +2,7 @@
 
 A deterministic fake server derives every logprob from the prompt it receives, so any
 difference in prompt rendering, letter parsing, flooring or order averaging changes the
-result. Python's output is recorded in `data/letter_replay.json`, and
+result. Python's output is recorded in `fixtures/letter_replay.json`, and
 `replay_matches_the_python_golden_file` in serve/jev/src/llm.rs serves the same rule
 to the Rust scorer and checks it against that file. Regenerate with
 `JEV_REGEN_REPLAY=1 pytest tests/test_letter_replay.py` after an intended change.
@@ -22,7 +22,7 @@ from jev_eval.llm import LETTERS
 from jev_eval.schema import Item, Kind
 from jev_eval.server import ServerConfig, ServerLetterLogprob
 
-GOLDEN = Path(__file__).parent / "data" / "letter_replay.json"
+GOLDEN = Path(__file__).parent / "fixtures" / "letter_replay.json"
 MAX_STATE_CHARS = 80
 ORDER_CAP, ORDER_SEED = 24, 0
 ITEMS = [
