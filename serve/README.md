@@ -9,6 +9,12 @@ serve/
   jev/    jev binary: candle readout adapter, HTTP adapter (axum), predict CLI.
 ```
 
+Status: an unaccepted serving slice. It serves the readout alone, not the M2b blend
+with the 35B, and parity on the reviewed items is not yet recorded.
+
+The binary is standalone (no Python, no ONNX runtime) but not pure Rust: the tokenizer's
+regex backend, `onig_sys`, compiles C, so a build needs a C compiler.
+
 ## Run
 
 ```sh
@@ -35,8 +41,15 @@ curl -s localhost:8090/v1/score -H 'content-type: application/json' -d '{
 blank question or option, a wrong option count or an unknown field is a 4xx with
 `{error}`; a model failure is a 500.
 
-The server binds to localhost by default and has no authentication: put it behind
-something that does before exposing it beyond the machine.
+The API has no authentication, so `serve` refuses any `--addr` that is not a loopback IP.
+At most 2 questions are scored at once (each already uses every core); further requests
+get 503 immediately instead of queueing.
+
+The model is read fully into memory at start-up and identified by a digest of its
+artifact files (sha256 over `path\tsha256(file)` lines for `readout.json`,
+`readout_head.pt` and `encoder/{config.json, model.safetensors, tokenizer.json}`). The
+first 12 hex digits are part of the model name in every reply, so editing the run
+directory afterwards cannot silently change what is served.
 
 ## Parity with the Python readout
 
@@ -48,8 +61,16 @@ file; `jev-parity` (eval/) scores the same file in PyTorch and compares:
 jev-parity --model RUN_DIR --items data/decisions-v4/reviewed.jsonl --rust rust.jsonl
 ```
 
-It fails on any probability more than `--tol` (default 1e-4) apart or any changed top
-choice. Expect differences around 1e-5 from float32 summation order.
+`jev predict` writes a receipt line first: the git commit it was built from (`-dirty`
+if the tree had changes), the model digest, the items file's sha256 and the row count.
+`jev-parity` refuses to compare unless both digests match the files it was given and the
+rows are exactly the items in file order. It then fails on any probability more than
+`--tol` (default 1e-4) apart or any changed top choice. Expect differences around 1e-5
+from float32 summation order.
+
+Parity shows the two implementations agree on one model and one item file. It is not
+evidence about model quality, the choice of model, or whether the item set is the right
+one.
 
 What keeps them equal: the same pair tokenisation (state truncated first to the
 trained `max_len`, the option text kept whole), options scored in text order, mean

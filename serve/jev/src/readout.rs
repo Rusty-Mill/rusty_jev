@@ -15,6 +15,7 @@ use jev_core::{
     Question, ScoreError, Scorer, Temperature, apply_temperature, in_text_order, softmax,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokenizers::{
     EncodeInput, PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationDirection,
     TruncationParams, TruncationStrategy,
@@ -32,9 +33,10 @@ struct TrainMeta {
     max_len: usize,
 }
 
-/// A loaded readout. Cheap to share: weights are immutable after loading.
+/// A loaded readout. Weights are owned and immutable after loading.
 pub struct Readout {
     name: String,
+    digest: String,
     encoder: ModernBert,
     head: Linear,
     tokenizer: Tokenizer,
@@ -42,46 +44,84 @@ pub struct Readout {
     device: Device,
 }
 
+/// Artifact files that define a readout, in digest order (paths relative to its directory).
+pub const ARTIFACTS: [&str; 5] = [
+    "readout.json",
+    "readout_head.pt",
+    "encoder/config.json",
+    "encoder/model.safetensors",
+    "encoder/tokenizer.json",
+];
+
 impl Readout {
     /// Load a readout directory on the CPU.
+    ///
+    /// Every artifact is read into memory once, hashed, and parsed from those bytes, so the
+    /// digest names exactly the weights being served and later edits to the run directory
+    /// cannot change a loaded model. The head is the exception: candle reads `.pt` files by
+    /// path only, so its bytes are re-read after loading and must match the hashed copy.
     pub fn load(dir: &Path) -> Result<Self> {
         let device = Device::Cpu;
-        let meta: Meta = read_json(&dir.join("readout.json"))?;
+        let mut files: Vec<Vec<u8>> = ARTIFACTS
+            .iter()
+            .map(|rel| read(&dir.join(rel)))
+            .collect::<Result<_>>()?;
+        let digest = artifact_digest(
+            ARTIFACTS
+                .iter()
+                .copied()
+                .zip(files.iter().map(Vec::as_slice)),
+        );
+        let [readout_json, head_pt, config_json, weights, tokenizer_json] =
+            std::array::from_fn(|i| std::mem::take(&mut files[i]));
+
+        let meta: Meta = serde_json::from_slice(&readout_json).context("parsing readout.json")?;
         let temperature = Temperature::new(meta.temperature).with_context(|| {
             format!(
                 "readout.json: temperature must be positive, got {}",
                 meta.temperature
             )
         })?;
-        let enc_dir = dir.join("encoder");
-        let config = encoder_config(read_json(&enc_dir.join("config.json"))?)?;
-        let weights = enc_dir.join("model.safetensors");
-        // SAFETY: the file is mapped read-only and not modified while the model lives.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, &device) }
-            .with_context(|| format!("loading {}", weights.display()))?;
+        let config = encoder_config(
+            serde_json::from_slice(&config_json).context("parsing encoder/config.json")?,
+        )?;
+        let vb = VarBuilder::from_buffered_safetensors(weights, DType::F32, &device)
+            .context("loading encoder/model.safetensors")?;
         // `save_pretrained` on the bare encoder writes keys without the `model.` prefix
         // candle's ModernBert expects.
         let vb = vb.rename_f(|k| k.strip_prefix("model.").unwrap_or(k).to_string());
         let encoder = ModernBert::load(vb, &config).context("building the encoder")?;
-        let head = load_head(&dir.join("readout_head.pt"), config.hidden_size, &device)?;
-        let tokenizer = pair_tokenizer(
-            &enc_dir.join("tokenizer.json"),
-            meta.train.max_len,
-            config.pad_token_id,
-        )?;
+        let head_path = dir.join("readout_head.pt");
+        let head = load_head(&head_path, config.hidden_size, &device)?;
+        ensure!(
+            sha256_hex(&read(&head_path)?) == sha256_hex(&head_pt),
+            "{} changed while loading",
+            head_path.display()
+        );
+        let tokenizer = pair_tokenizer(&tokenizer_json, meta.train.max_len, config.pad_token_id)?;
         let dir_name = dir
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let name = format!("readout:{dir_name}+T={:.2}", temperature.get());
+        let name = format!(
+            "readout:{dir_name}+T={:.2}#{}",
+            temperature.get(),
+            &digest[..12]
+        );
         Ok(Self {
             name,
+            digest,
             encoder,
             head,
             tokenizer,
             temperature,
             device,
         })
+    }
+
+    /// sha256 over the artifacts this readout was loaded from; see [`artifact_digest`].
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 
     /// Untempered distribution over the question's options, in their given order.
@@ -158,15 +198,12 @@ fn load_head(path: &Path, hidden: usize, device: &Device) -> Result<Linear> {
 
 /// Pair tokenizer that truncates the state first and keeps the option text whole, as
 /// `hf_tokenizer(...)` with `truncation="only_first"` and `padding=True`.
-fn pair_tokenizer(path: &Path, max_len: usize, pad_id: u32) -> Result<Tokenizer> {
-    let mut tok = Tokenizer::from_file(path)
+fn pair_tokenizer(json: &[u8], max_len: usize, pad_id: u32) -> Result<Tokenizer> {
+    let mut tok = Tokenizer::from_bytes(json)
         .map_err(anyhow::Error::msg)
-        .with_context(|| format!("loading {}", path.display()))?;
+        .context("loading encoder/tokenizer.json")?;
     let Some(pad_token) = tok.id_to_token(pad_id) else {
-        bail!(
-            "{}: pad id {pad_id} is not in the vocabulary",
-            path.display()
-        );
+        bail!("encoder/tokenizer.json: pad id {pad_id} is not in the vocabulary");
     };
     tok.with_truncation(Some(TruncationParams {
         max_length: max_len,
@@ -209,10 +246,24 @@ fn encoder_config(mut raw: serde_json::Value) -> Result<Config> {
     serde_json::from_value(raw).context("config.json is not a ModernBERT config")
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Digest of a readout: sha256 of the lines `"{relative path}\t{sha256 of file}\n"` in
+/// [`ARTIFACTS`] order. `jev_eval.parity.artifact_digest` computes the same value.
+pub fn artifact_digest<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
+    let manifest: String = files
+        .map(|(rel, bytes)| format!("{rel}\t{}\n", sha256_hex(bytes)))
+        .collect();
+    sha256_hex(manifest.as_bytes())
 }
 
 #[cfg(test)]
@@ -258,6 +309,18 @@ mod tests {
     fn missing_rope_theta_is_an_error() {
         let err = encoder_config(base()).unwrap_err();
         assert!(err.to_string().contains("global_rope_theta"));
+    }
+
+    #[test]
+    fn digest_matches_the_documented_manifest() {
+        // sha256("a\t" + sha256("x") + "\n"), computed independently with sha256sum.
+        let d = artifact_digest([("a", b"x".as_slice())].into_iter());
+        let manifest = format!("a\t{}\n", sha256_hex(b"x"));
+        assert_eq!(d, sha256_hex(manifest.as_bytes()));
+        assert_eq!(
+            sha256_hex(b"x"),
+            "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+        );
     }
 
     #[test]

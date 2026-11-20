@@ -1,13 +1,21 @@
 """Parity check: do the Rust server's readout predictions match the Python readout's?
 
 Run `jev predict --model DIR --items FILE > rust.jsonl` (serve/), then
-`jev-parity --model DIR --items FILE --rust rust.jsonl`. Exits 1 when any probability
-differs by more than `--tol` or any top choice differs.
+`jev-parity --model DIR --items FILE --rust rust.jsonl`.
+
+The Rust output opens with a receipt naming the build commit, the readout's artifact
+digest and the items file's sha256. The check refuses to compare unless both digests match
+the files given here and the prediction rows are exactly the items, in file order. It then
+exits 1 when any probability differs by more than `--tol` or any top choice differs.
+
+This measures numerical agreement between two implementations of one model only. It says
+nothing about the model's quality or whether the item set is the right one to judge it on.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections.abc import Callable, Sequence
@@ -19,6 +27,64 @@ import numpy as np
 from jev_eval.io import load_items
 from jev_eval.metrics import Vec, nll
 from jev_eval.schema import Item
+
+# Must match `ARTIFACTS` in serve/jev/src/readout.rs.
+ARTIFACTS = (
+    "readout.json",
+    "readout_head.pt",
+    "encoder/config.json",
+    "encoder/model.safetensors",
+    "encoder/tokenizer.json",
+)
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def artifact_digest(model_dir: Path) -> str:
+    """sha256 of the lines `"{relative path}\\t{sha256 of file}\\n"`, in ARTIFACTS order."""
+    manifest = "".join(f"{rel}\t{sha256_hex((model_dir / rel).read_bytes())}\n" for rel in ARTIFACTS)
+    return sha256_hex(manifest.encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class RustRun:
+    """Parsed `jev predict` output: its receipt and the rows in output order."""
+
+    receipt: dict[str, object]
+    ids: tuple[str, ...]
+    probs: tuple[Vec, ...]
+
+
+def load_rust(path: Path) -> RustRun:
+    """Read `jev predict` output; the first non-blank line must be the receipt."""
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not rows or "receipt" not in rows[0]:
+        raise ValueError(f"{path}: first line is not a jev predict receipt")
+    body = rows[1:]
+    return RustRun(
+        receipt=dict(rows[0]["receipt"]),
+        ids=tuple(str(r["id"]) for r in body),
+        probs=tuple(np.asarray(r["probs"], dtype=np.float64) for r in body),
+    )
+
+
+def check_binding(run: RustRun, items: Sequence[Item], model_digest: str, items_sha256: str) -> None:
+    """Refuse a comparison whose Rust side was produced from other files or other rows."""
+    receipt = run.receipt
+    if receipt.get("model_digest") != model_digest:
+        raise ValueError(f"model digest mismatch: rust {receipt.get('model_digest')}, here {model_digest}")
+    if receipt.get("items_sha256") != items_sha256:
+        raise ValueError(f"items file mismatch: rust {receipt.get('items_sha256')}, here {items_sha256}")
+    expected = tuple(i.id for i in items)
+    if receipt.get("items") != len(expected) or run.ids != expected:
+        extra = sorted(set(run.ids) - set(expected))[:5]
+        missing = sorted(set(expected) - set(run.ids))[:5]
+        raise ValueError(
+            f"rust rows are not the items in file order: {len(run.ids)} rows for {len(expected)} items, "
+            f"extra {extra}, missing {missing}"
+        )
 
 
 @dataclass(frozen=True)
@@ -44,41 +110,24 @@ class Report:
         ]
 
 
-def load_rust(path: Path) -> dict[str, Vec]:
-    """`{"id", "probs"}` lines from `jev predict`, keyed by id."""
-    out: dict[str, Vec] = {}
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        if row["id"] in out:
-            raise ValueError(f"{path}:{n}: duplicate id {row['id']}")
-        out[str(row["id"])] = np.asarray(row["probs"], dtype=np.float64)
-    return out
-
-
-def compare(items: Sequence[Item], python: Callable[[Item], Vec], rust: dict[str, Vec]) -> Report:
-    """Score every item with `python` and compare against the Rust predictions."""
-    if not items:
-        raise ValueError("no items to compare")
-    missing = [i.id for i in items if i.id not in rust]
-    if missing:
-        raise ValueError(f"rust predictions lack {len(missing)} items, e.g. {missing[:5]}")
+def compare(items: Sequence[Item], python: Callable[[Item], Vec], rust: Sequence[Vec]) -> Report:
+    """Score every item with `python` and compare with `rust`, given in the same order."""
+    if not items or len(items) != len(rust):
+        raise ValueError(f"need equal, non-empty inputs; got {len(items)} items and {len(rust)} rust rows")
     py = [python(i) for i in items]
-    rs = [rust[i.id] for i in items]
-    for item, p, r in zip(items, py, rs, strict=True):
+    for item, p, r in zip(items, py, rust, strict=True):
         if p.shape != r.shape:
             raise ValueError(f"item {item.id}: python has {p.shape[0]} probabilities, rust {r.shape[0]}")
-    diffs = [float(np.max(np.abs(p - r))) for p, r in zip(py, rs, strict=True)]
+    diffs = [float(np.max(np.abs(p - r))) for p, r in zip(py, rust, strict=True)]
     worst = int(np.argmax(diffs))
     targets = [np.asarray(i.target, dtype=np.float64) for i in items]
     return Report(
         n=len(items),
         max_abs_diff=diffs[worst],
         worst_id=items[worst].id,
-        choice_mismatches=tuple(i.id for i, p, r in zip(items, py, rs, strict=True) if p.argmax() != r.argmax()),
+        choice_mismatches=tuple(i.id for i, p, r in zip(items, py, rust, strict=True) if p.argmax() != r.argmax()),
         nll_python=nll(py, targets),
-        nll_rust=nll(rs, targets),
+        nll_rust=nll(list(rust), targets),
     )
 
 
@@ -91,10 +140,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=8)
     args = ap.parse_args(argv)
 
+    items = load_items(args.items)
+    run = load_rust(args.rust)
+    model_digest = artifact_digest(args.model)
+    items_sha256 = sha256_hex(args.items.read_bytes())
+    check_binding(run, items, model_digest, items_sha256)
+
     from jev_eval.readout import load_predictor  # needs the llm extra
 
-    predictor = load_predictor(args.model, threads=args.threads)
-    report = compare(load_items(args.items), predictor.predict, load_rust(args.rust))
+    report = compare(items, load_predictor(args.model, threads=args.threads).predict, run.probs)
+    print(f"rust build {run.receipt.get('git_commit')} (jev {run.receipt.get('jev_version')})")
+    print(f"model digest {model_digest}")
+    print(f"items sha256 {items_sha256}")
     print("\n".join(report.lines()))
     ok = report.ok(args.tol)
     print("PASS" if ok else f"FAIL (tol {args.tol:g})")

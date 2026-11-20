@@ -4,7 +4,9 @@
 //!   `{model, probs, choice}`; probabilities follow the request's option order.
 //! - `GET /healthz` returns `{model}` once the model is loaded.
 //!
-//! Invalid questions get 422 with `{error}`; scorer failures get 500.
+//! Invalid questions get 422 with `{error}`; scorer failures get 500. At most
+//! `max_in_flight` questions are scored at once; requests beyond that get 503 at once
+//! rather than queueing without bound.
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use jev_core::{Kind, Question, Scorer, argmax};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 /// Request body for `POST /v1/score`.
 #[derive(Debug, Deserialize)]
@@ -59,21 +62,29 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-type Shared = Arc<dyn Scorer>;
+#[derive(Clone)]
+struct AppState {
+    scorer: Arc<dyn Scorer>,
+    permits: Arc<Semaphore>,
+}
 
-pub fn router(scorer: Shared) -> Router {
+pub fn router(scorer: Arc<dyn Scorer>, max_in_flight: usize) -> Router {
+    let state = AppState {
+        scorer,
+        permits: Arc::new(Semaphore::new(max_in_flight)),
+    };
     Router::new()
         .route("/v1/score", post(score))
         .route("/healthz", get(health))
-        .with_state(scorer)
+        .with_state(state)
 }
 
-async fn health(State(scorer): State<Shared>) -> Response {
-    Json(serde_json::json!({ "model": scorer.name() })).into_response()
+async fn health(State(app): State<AppState>) -> Response {
+    Json(serde_json::json!({ "model": app.scorer.name() })).into_response()
 }
 
 async fn score(
-    State(scorer): State<Shared>,
+    State(app): State<AppState>,
     body: Result<Json<ScoreRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -84,9 +95,21 @@ async fn score(
         Ok(q) => q,
         Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, e.0),
     };
-    // Encoder inference is CPU-bound; keep it off the async workers.
+    let Ok(permit) = app.permits.clone().try_acquire_owned() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy: too many questions in flight, retry shortly",
+        );
+    };
+    // Encoder inference is CPU-bound; keep it off the async workers. The permit moves into
+    // the blocking task, so the bound holds even if the client disconnects mid-score.
+    let scorer = app.scorer;
     let model = scorer.name().to_string();
-    let result = tokio::task::spawn_blocking(move || scorer.score(&question)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scorer.score(&question)
+    })
+    .await;
     let probs = match result {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -145,7 +168,7 @@ mod tests {
         let req = Request::post("/v1/score")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()));
-        let res = router(Arc::new(Fake))
+        let res = router(Arc::new(Fake), 1)
             .oneshot(req.expect("request"))
             .await
             .expect("response");
@@ -200,11 +223,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn over_capacity_is_503() {
+        let req = Request::post("/v1/score")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"kind":"choice","question":"q","options":["a","b"]}"#,
+            ))
+            .expect("request");
+        let res = router(Arc::new(Fake), 0)
+            .oneshot(req)
+            .await
+            .expect("response");
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn health_names_the_model() {
         let req = Request::get("/healthz")
             .body(Body::empty())
             .expect("request");
-        let res = router(Arc::new(Fake)).oneshot(req).await.expect("response");
+        let res = router(Arc::new(Fake), 1)
+            .oneshot(req)
+            .await
+            .expect("response");
         assert_eq!(res.status(), StatusCode::OK);
     }
 }

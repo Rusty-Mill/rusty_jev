@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jev_eval.parity import compare, load_rust
+from jev_eval.parity import ARTIFACTS, RustRun, artifact_digest, check_binding, compare, load_rust, sha256_hex
 from jev_eval.schema import Item, Kind
 
 
@@ -17,38 +17,74 @@ def python(_: Item) -> np.ndarray:
     return np.array([0.6, 0.3, 0.1])
 
 
+def run(ids: tuple[str, ...], items: int | None = None, model: str = "m", sha: str = "i") -> RustRun:
+    receipt = {"model_digest": model, "items_sha256": sha, "items": len(ids) if items is None else items}
+    return RustRun(receipt=receipt, ids=ids, probs=tuple(python(item(i)) for i in ids))
+
+
 def test_identical_predictions_pass() -> None:
-    report = compare([item("x"), item("y")], python, {"x": python(item("x")), "y": python(item("y"))})
+    report = compare([item("x"), item("y")], python, [python(item("x")), python(item("y"))])
     assert report.max_abs_diff == 0.0
     assert report.ok(1e-6)
     assert report.nll_python == report.nll_rust
 
 
 def test_small_drift_is_measured_against_tolerance() -> None:
-    report = compare([item("x")], python, {"x": np.array([0.6 + 2e-5, 0.3 - 2e-5, 0.1])})
+    report = compare([item("x")], python, [np.array([0.6 + 2e-5, 0.3 - 2e-5, 0.1])])
     assert report.max_abs_diff == pytest.approx(2e-5)
     assert report.ok(1e-4)
     assert not report.ok(1e-5)
 
 
 def test_choice_flip_fails_even_within_tolerance() -> None:
-    report = compare([item("x")], lambda _: np.array([0.5, 0.5 - 1e-9, 0.0]), {"x": np.array([0.5 - 1e-9, 0.5, 0.0])})
+    report = compare([item("x")], lambda _: np.array([0.5, 0.5 - 1e-9, 0.0]), [np.array([0.5 - 1e-9, 0.5, 0.0])])
     assert report.choice_mismatches == ("x",)
     assert not report.ok(1.0)
 
 
-def test_missing_and_misshapen_predictions_are_errors() -> None:
-    with pytest.raises(ValueError, match="lack 1 items"):
-        compare([item("x")], python, {})
+def test_length_and_shape_mismatches_are_errors() -> None:
+    with pytest.raises(ValueError, match="1 items and 0 rust rows"):
+        compare([item("x")], python, [])
     with pytest.raises(ValueError, match="python has 3 probabilities, rust 2"):
-        compare([item("x")], python, {"x": np.array([0.5, 0.5])})
+        compare([item("x")], python, [np.array([0.5, 0.5])])
 
 
-def test_load_rust_rejects_duplicates(tmp_path: Path) -> None:
+def test_binding_accepts_exact_rows() -> None:
+    check_binding(run(("x", "y")), [item("x"), item("y")], "m", "i")
+
+
+@pytest.mark.parametrize(
+    ("rust", "match"),
+    [
+        (run(("x", "y"), model="other"), "model digest mismatch"),
+        (run(("x", "y"), sha="other"), "items file mismatch"),
+        (run(("y", "x")), "not the items in file order"),
+        (run(("x", "y", "z")), r"extra \['z'\]"),
+        (run(("x",)), r"missing \['y'\]"),
+        (run(("x", "y"), items=3), "not the items in file order"),
+    ],
+)
+def test_binding_rejects_mismatches(rust: RustRun, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        check_binding(rust, [item("x"), item("y")], "m", "i")
+
+
+def test_load_rust_requires_a_receipt_first(tmp_path: Path) -> None:
     path = tmp_path / "rust.jsonl"
-    row = json.dumps({"id": "x", "model": "m", "probs": [1.0, 0.0]})
-    path.write_text(f"{row}\n\n", encoding="utf-8")
-    assert list(load_rust(path)) == ["x"]
-    path.write_text(f"{row}\n{row}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="duplicate id x"):
+    row = json.dumps({"id": "x", "probs": [1.0, 0.0]})
+    path.write_text(f"{row}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a jev predict receipt"):
         load_rust(path)
+    path.write_text(json.dumps({"receipt": {"items": 1}}) + f"\n\n{row}\n", encoding="utf-8")
+    loaded = load_rust(path)
+    assert loaded.ids == ("x",)
+    assert loaded.receipt == {"items": 1}
+
+
+def test_artifact_digest_matches_the_rust_manifest(tmp_path: Path) -> None:
+    for rel in ARTIFACTS:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(rel.encode())
+    manifest = "".join(f"{rel}\t{sha256_hex(rel.encode())}\n" for rel in ARTIFACTS)
+    assert artifact_digest(tmp_path) == sha256_hex(manifest.encode())
+    assert sha256_hex(b"x") == "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"

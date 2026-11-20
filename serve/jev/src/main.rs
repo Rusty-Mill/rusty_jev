@@ -1,14 +1,15 @@
 //! `jev`: serve a trained readout over HTTP, or score an eval JSONL file for parity checks.
 //!
 //! ```text
-//! jev serve   --model DIR [--addr 127.0.0.1:8090]
-//! jev predict --model DIR --items FILE.jsonl     # writes {"id", "probs"} lines to stdout
+//! jev serve   --model DIR [--addr 127.0.0.1:8090]   # loopback addresses only
+//! jev predict --model DIR --items FILE.jsonl     # stdout: a {"receipt"} line, then {"id", "probs"} lines
 //! ```
 
 mod http;
 mod readout;
 
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,6 +22,9 @@ use crate::readout::Readout;
 
 const USAGE: &str = "usage:\n  jev serve --model DIR [--addr HOST:PORT]\n  jev predict --model DIR --items FILE.jsonl";
 const DEFAULT_ADDR: &str = "127.0.0.1:8090";
+/// Requests scored concurrently; more get 503. Each scoring already uses every core, so
+/// a larger bound adds memory and latency, not throughput.
+const MAX_IN_FLIGHT: usize = 2;
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -72,6 +76,7 @@ fn parse(args: &[String]) -> Result<Command> {
 }
 
 fn serve(model: PathBuf, addr: &str) -> Result<()> {
+    let addr = loopback(addr)?;
     let scorer: Arc<dyn Scorer> = Arc::new(Readout::load(&model)?);
     eprintln!("loaded {}", scorer.name());
     let runtime = tokio::runtime::Runtime::new().context("starting the async runtime")?;
@@ -79,11 +84,23 @@ fn serve(model: PathBuf, addr: &str) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding {addr}"))?;
-        eprintln!("listening on http://{addr}");
-        axum::serve(listener, http::router(scorer))
+        eprintln!("listening on http://{addr} (at most {MAX_IN_FLIGHT} requests scored at once)");
+        axum::serve(listener, http::router(scorer, MAX_IN_FLIGHT))
             .await
             .context("server stopped")
     })
+}
+
+/// The listen address, refused unless it is a loopback IP: the API has no authentication,
+/// so this slice is local-only.
+fn loopback(addr: &str) -> Result<SocketAddr> {
+    let parsed: SocketAddr = addr
+        .parse()
+        .with_context(|| format!("--addr {addr:?} is not IP:PORT"))?;
+    if !parsed.ip().is_loopback() {
+        bail!("--addr {addr} is not a loopback address; the API is unauthenticated and local-only");
+    }
+    Ok(parsed)
 }
 
 /// One line of an eval items file; fields scoring does not use (target, pair_id) are ignored.
@@ -97,24 +114,37 @@ struct ItemLine {
     options: Vec<String>,
 }
 
+/// First line of `jev predict` output: what produced the predictions that follow.
+#[derive(Serialize)]
+struct Receipt<'a> {
+    jev_version: &'a str,
+    git_commit: &'a str,
+    model_dir: String,
+    model_digest: &'a str,
+    items_file: String,
+    items_sha256: String,
+    items: usize,
+}
+
 #[derive(Serialize)]
 struct Prediction<'a> {
     id: &'a str,
-    model: &'a str,
     probs: Vec<f64>,
 }
 
+/// Score every item, then write `{"receipt": …}` and one `{id, probs}` line per item, in
+/// file order. Nothing is written unless every item scores.
 fn predict(model: PathBuf, items: PathBuf) -> Result<()> {
     let scorer = Readout::load(&model)?;
-    let file =
-        std::fs::File::open(&items).with_context(|| format!("opening {}", items.display()))?;
-    let mut out = BufWriter::new(std::io::stdout().lock());
-    for (n, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.with_context(|| format!("reading {} line {}", items.display(), n + 1))?;
+    let bytes = std::fs::read(&items).with_context(|| format!("reading {}", items.display()))?;
+    let text =
+        std::str::from_utf8(&bytes).with_context(|| format!("{} is not UTF-8", items.display()))?;
+    let mut rows = Vec::new();
+    for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let item: ItemLine = serde_json::from_str(&line)
+        let item: ItemLine = serde_json::from_str(line)
             .with_context(|| format!("{} line {}", items.display(), n + 1))?;
         let question = ScoreRequest {
             kind: item.kind,
@@ -127,14 +157,22 @@ fn predict(model: PathBuf, items: PathBuf) -> Result<()> {
         let probs = scorer
             .score(&question)
             .with_context(|| format!("item {}", item.id))?;
-        serde_json::to_writer(
-            &mut out,
-            &Prediction {
-                id: &item.id,
-                model: scorer.name(),
-                probs,
-            },
-        )?;
+        rows.push((item.id, probs));
+    }
+    let receipt = Receipt {
+        jev_version: env!("CARGO_PKG_VERSION"),
+        git_commit: env!("JEV_GIT_COMMIT"),
+        model_dir: model.display().to_string(),
+        model_digest: scorer.digest(),
+        items_file: items.display().to_string(),
+        items_sha256: readout::sha256_hex(&bytes),
+        items: rows.len(),
+    };
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer(&mut out, &serde_json::json!({ "receipt": receipt }))?;
+    out.write_all(b"\n")?;
+    for (id, probs) in rows {
+        serde_json::to_writer(&mut out, &Prediction { id: &id, probs })?;
         out.write_all(b"\n")?;
     }
     out.flush().context("writing predictions")
@@ -168,6 +206,15 @@ mod tests {
                 items: "t.jsonl".into()
             }
         );
+    }
+
+    #[test]
+    fn only_loopback_addresses_are_served() {
+        assert!(loopback("127.0.0.1:8090").is_ok());
+        assert!(loopback("[::1]:8090").is_ok());
+        assert!(loopback("0.0.0.0:8090").is_err());
+        assert!(loopback("192.168.10.104:8090").is_err());
+        assert!(loopback("localhost:8090").is_err());
     }
 
     #[test]
