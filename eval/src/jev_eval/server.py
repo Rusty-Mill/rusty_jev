@@ -43,19 +43,20 @@ MAX_RESPONSE_BYTES = 1 << 20
 _CHUNK = 64 * 1024
 
 
-def _abort(conn: http.client.HTTPConnection) -> None:
-    """Deadline hit: shut the socket so any blocked read or write returns at once."""
-    sock = conn.sock
-    if sock is None:  # not connected yet, or already closed by the request path
-        return
+def _abort(sock: socket.socket) -> None:
+    """Deadline hit: shut the request's socket so any blocked read or write returns at once.
+
+    Takes the socket itself, not the connection: for a closing response `HTTPConnection`
+    drops its own `sock` while the response still reads from it.
+    """
     try:
         sock.shutdown(socket.SHUT_RDWR)
-    except OSError:  # the request finished and closed it in the meantime; nothing to stop
+    except OSError:  # already closed because the request finished; nothing left to stop
         return
 
 
 def _read_capped(resp: http.client.HTTPResponse, deadline: float) -> bytes:
-    """The whole body, refusing more than `MAX_RESPONSE_BYTES` or reading past `deadline`."""
+    """The whole body, refusing more than `MAX_RESPONSE_BYTES` or finishing past `deadline`."""
     chunks: list[bytes] = []
     size = 0
     while chunk := resp.read(_CHUNK):
@@ -65,19 +66,31 @@ def _read_capped(resp: http.client.HTTPResponse, deadline: float) -> bytes:
         if time.monotonic() > deadline:
             raise TimeoutError("server response did not finish before the deadline")
         chunks.append(chunk)
+    if time.monotonic() > deadline:  # EOF can arrive because the watchdog shut the socket
+        raise TimeoutError("server response did not finish before the deadline")
     return b"".join(chunks)
 
 
 def post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
-    """POST `payload` to `url` directly and parse the JSON reply, all within `timeout_s`."""
+    """POST `payload` to `url` directly and parse the JSON reply, all within `timeout_s`.
+
+    The deadline covers connect, sending, response headers and the whole body: connect is
+    bounded by the socket timeout, and from then on a watchdog holding the request's own
+    socket shuts it when the deadline passes, whoever is reading from it.
+    """
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "http" or not parts.hostname:
         raise ValueError(f"only plain http://host URLs are supported, got {url!r}")
     deadline = time.monotonic() + timeout_s
     conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout_s)
-    watchdog = threading.Timer(timeout_s, _abort, (conn,))
-    watchdog.start()
+    resp: http.client.HTTPResponse | None = None
+    watchdog: threading.Timer | None = None
+    sock: socket.socket | None = None
     try:
+        conn.connect()
+        sock = conn.sock
+        watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), _abort, (sock,))
+        watchdog.start()
         conn.request("POST", parts.path or "/", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         body = _read_capped(resp, deadline)
@@ -86,8 +99,13 @@ def post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, 
             raise TimeoutError(f"{url}: no complete response within {timeout_s:.0f}s") from e
         raise
     finally:
-        watchdog.cancel()
+        if watchdog is not None:
+            watchdog.cancel()
+        if resp is not None:
+            resp.close()
         conn.close()
+        if sock is not None:
+            sock.close()
     if resp.status != 200:
         raise RuntimeError(f"server returned {resp.status}: {body[:300]!r}")
     return json.loads(body)

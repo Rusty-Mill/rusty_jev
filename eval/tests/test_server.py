@@ -175,6 +175,14 @@ def trickle(conn: socket.socket) -> None:
         time.sleep(0.05)
 
 
+def trickle_closing(conn: socket.socket) -> None:
+    """A closing response with no length: the body runs until the server hangs up."""
+    conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+    for _ in range(100):
+        conn.sendall(b" ")
+        time.sleep(0.05)
+
+
 def slow_headers(conn: socket.socket) -> None:
     for byte in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 100:
         conn.sendall(bytes([byte]))
@@ -194,7 +202,9 @@ def oversize(status: str) -> Callable[[socket.socket], None]:
     return respond
 
 
-@pytest.mark.parametrize("respond", [trickle, slow_headers], ids=["trickled-body", "trickled-headers"])
+@pytest.mark.parametrize(
+    "respond", [trickle, trickle_closing, slow_headers], ids=["trickled-body", "trickled-closing-body", "trickled-headers"]
+)
 def test_the_deadline_covers_headers_and_the_whole_body(respond: Callable[[socket.socket], None]) -> None:
     """Each read arrives well inside the timeout, but the whole response does not."""
     url = raw_server(respond)
