@@ -1,7 +1,7 @@
 //! Probability helpers, numerically identical to `jev_eval.calibrate` and `jev_eval.blend`.
 
 /// Floor applied before taking logs, as `jev_eval.metrics.EPS`.
-const EPS: f64 = 1e-12;
+pub(crate) const EPS: f64 = 1e-12;
 
 /// Largest allowed deviation of a distribution's sum from 1 (`jev_eval.parity.SUM_TOL`).
 pub const SUM_TOL: f64 = 1e-6;
@@ -15,6 +15,8 @@ pub struct Temperature(f64);
 impl Temperature {
     pub const MIN: f64 = 0.01;
     pub const MAX: f64 = 100.0;
+    /// No scaling: the raw model distribution.
+    pub const ONE: Self = Self(1.0);
 
     pub fn new(t: f64) -> Option<Self> {
         (Self::MIN..=Self::MAX).contains(&t).then_some(Self(t))

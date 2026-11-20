@@ -5,12 +5,14 @@ readout directory unchanged and answers typed decision questions over HTTP.
 
 ```
 serve/
-  core/   jev-core: Question, Kind, temperature, text-order scoring, Scorer port. No I/O.
-  jev/    jev binary: candle readout adapter, HTTP adapter (axum), predict CLI.
+  core/   jev-core: Question, Kind, temperature, text-order scoring, letter prompts and
+          all-orders averaging, log-linear Blend, Scorer port. No I/O.
+  jev/    jev binary: candle readout adapter, 35B adapter (OpenAI-compatible server),
+          blend.json loader, HTTP adapter (axum), predict CLI.
 ```
 
-Status: an unaccepted serving slice. It serves the readout alone, not the M2b blend
-with the 35B, and parity on the reviewed items is not yet recorded.
+Status: serves either the readout alone (`--model DIR`) or the readout x 35B blend
+(`--blend FILE`, see below).
 
 The binary is standalone (no Python, no ONNX runtime) but not pure Rust: the tokenizer's
 regex backend, `onig_sys`, compiles C, so a build needs a C compiler.
@@ -70,7 +72,36 @@ Tokenizer contract, shared by both languages: pairs are truncated state-first to
 trained `max_len` on the right and padded on the right. A `tokenizer_config.json` asking
 for `truncation_side` or `padding_side` other than `right` is refused at load.
 
-## Parity with the Python readout
+## Blend (readout x 35B)
+
+The M2b model is a log-linear blend `p ∝ readout^a · 35B^b` of the untempered readout and
+the 35B letter scorer averaged over option orders. Fit the weights on held-out items and
+write the artifact, then serve it:
+
+```sh
+jev-fit-blend --readout RUN_DIR --items data/decisions-v4/val.jsonl --out runs/m3-blend/blend.json
+./target/release/jev serve --blend runs/m3-blend/blend.json
+```
+
+`blend.json` holds the full-precision weights, the readout directory and its artifact
+digest (loading fails if the readout changed), the server settings and the explicit
+option-order table for 2–26 options, so both languages send the same prompts in the same
+sequence. A blend scores at most 26 options (one letter each); more is a 422.
+
+**Data boundary.** A blend sends each item's state, question and options to its 35B
+server. Exactly one destination is approved: `http://192.168.10.104:8080/v1`, model
+`qwen3.6-35b-a3b`, plain HTTP on the owner's LAN (approved 2026-11-20). It is compiled in
+as `APPROVED_SERVER` in both `serve/jev/src/blend_file.rs` and `jev_eval.blend_file`.
+`jev-fit-blend`, `jev serve/predict --blend` and `jev-parity --blend` all refuse any other
+URL or model, compared exactly, before sending anything. The build has no TLS transport,
+so no `https` URL is accepted. Changing the destination is a code change for review.
+Loaders in both languages bound the server settings (timeout ≤ 600 s, `top_logprobs`
+1–20, `floor` ≤ 0.01) and check the option-order table against the `orders.orderings`
+contract. Each component's distribution is checked before blending. Each question costs
+up to 24 server calls (every order for up to 4 options, 24 sampled orders above). The
+35B is named by URL and model only, not pinned by content.
+
+## Parity with the Python readout and blend
 
 Served predictions must match the evaluated ones. `jev predict` scores an eval items
 file; `jev-parity` (eval/) scores the same file in PyTorch and compares:
@@ -78,15 +109,21 @@ file; `jev-parity` (eval/) scores the same file in PyTorch and compares:
 ```sh
 ./target/release/jev predict --model RUN_DIR --items data/decisions-v4/reviewed.jsonl > rust.jsonl
 jev-parity --model RUN_DIR --items data/decisions-v4/reviewed.jsonl --rust rust.jsonl
+# blend: the same with --blend FILE on both sides
 ```
 
 `jev predict` writes a receipt line first: the git commit it was built from (`-dirty`
-if the tree had changes), the model digest, the items file's sha256 and the row count.
+if the tree had changes), the model kind and digest (readout artifact digest, or the
+blend.json sha256), the items file's sha256 and the row count.
 `jev-parity` refuses to compare unless the Rust build is a clean commit equal to its own
 clean checkout's HEAD, both digests match the bytes it reads (the readout digest is also
 rechecked after loading), and the rows are exactly the items in file order. It then fails on any probability more than
 `--tol` (default 1e-4) apart or any changed top choice. Expect differences around 1e-5
 from float32 summation order.
+
+For a blend both sides call the 35B server, so server-side nondeterminism (llama-server
+logprobs can depend on the previous request) adds to the difference; against a
+deterministic stand-in server the blend matched to about 1e-5.
 
 Parity shows the two implementations agree on one model and one item file. It is not
 evidence about model quality, the choice of model, or whether the item set is the right

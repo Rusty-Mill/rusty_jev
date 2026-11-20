@@ -96,6 +96,14 @@ async fn score(
         Ok(q) => q,
         Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, e.0),
     };
+    let max = app.scorer.max_options();
+    if question.options().len() > max {
+        let msg = format!(
+            "this model scores at most {max} options, got {}",
+            question.options().len()
+        );
+        return error(StatusCode::UNPROCESSABLE_ENTITY, msg);
+    }
     let Ok(permit) = app.permits.clone().try_acquire_owned() else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -159,6 +167,10 @@ mod tests {
             "fake"
         }
 
+        fn max_options(&self) -> usize {
+            3
+        }
+
         fn score(&self, q: &Question) -> Result<Vec<f64>, ScoreError> {
             match q.question() {
                 "boom" => return Err(ScoreError("backend down".into())),
@@ -217,6 +229,14 @@ mod tests {
                 .expect("message")
                 .contains("unknown kind")
         );
+    }
+
+    #[tokio::test]
+    async fn too_many_options_for_the_model_is_422() {
+        let (status, body) =
+            post_json(r#"{"kind":"choice","question":"q","options":["a","b","c","d"]}"#).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "this model scores at most 3 options, got 4");
     }
 
     #[tokio::test]
