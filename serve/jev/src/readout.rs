@@ -5,6 +5,7 @@
 //! `encoder/{config.json, model.safetensors, tokenizer.json}`, `readout_head.pt` and
 //! `readout.json` (training settings and the fitted temperature).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,7 +13,7 @@ use candle_core::{D, DType, Device, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
 use candle_transformers::models::modernbert::{Config, ModernBert};
 use jev_core::{
-    Kind, Question, ScoreError, Scorer, Temperature, apply_temperature, in_text_order, softmax,
+    Question, ScoreError, Scorer, Temperature, apply_temperature, in_text_order, softmax,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -45,9 +46,10 @@ pub struct Readout {
 }
 
 /// Artifact files that define a readout, in digest order (paths relative to its directory).
-pub const ARTIFACTS: [&str; 5] = [
-    "readout.json",
-    "readout_head.pt",
+/// Top-level files a readout consumes; everything under `encoder/` is consumed too.
+const TOP_FILES: [&str; 2] = ["readout.json", "readout_head.pt"];
+/// Encoder files this loader parses; others under `encoder/` are hashed but not read.
+const REQUIRED_ENCODER: [&str; 3] = [
     "encoder/config.json",
     "encoder/model.safetensors",
     "encoder/tokenizer.json",
@@ -62,18 +64,23 @@ impl Readout {
     /// path only, so its bytes are re-read after loading and must match the hashed copy.
     pub fn load(dir: &Path) -> Result<Self> {
         let device = Device::Cpu;
-        let mut files: Vec<Vec<u8>> = ARTIFACTS
-            .iter()
-            .map(|rel| read(&dir.join(rel)))
-            .collect::<Result<_>>()?;
-        let digest = artifact_digest(
-            ARTIFACTS
-                .iter()
-                .copied()
-                .zip(files.iter().map(Vec::as_slice)),
-        );
-        let [readout_json, head_pt, config_json, weights, tokenizer_json] =
-            std::array::from_fn(|i| std::mem::take(&mut files[i]));
+        let mut files = read_artifacts(dir)?;
+        let digest = artifact_digest(files.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
+        check_tokenizer_config(
+            files
+                .get("encoder/tokenizer_config.json")
+                .map(Vec::as_slice),
+        )?;
+        let mut take = |rel: &str| {
+            files
+                .remove(rel)
+                .with_context(|| format!("{} has no {rel}", dir.display()))
+        };
+        let readout_json = take("readout.json")?;
+        let head_pt = take("readout_head.pt")?;
+        let config_json = take("encoder/config.json")?;
+        let weights = take("encoder/model.safetensors")?;
+        let tokenizer_json = take("encoder/tokenizer.json")?;
 
         let meta: Meta = serde_json::from_slice(&readout_json).context("parsing readout.json")?;
         let temperature = Temperature::new(meta.temperature).with_context(|| {
@@ -121,21 +128,6 @@ impl Readout {
         })
     }
 
-    /// The same readout without its fitted temperature, as a blend component: the blend
-    /// weights absorb the temperature (`jev_eval.cli._blend` does the same).
-    pub fn untempered(mut self) -> Self {
-        self.temperature = Temperature::new(1.0).expect("1.0 is in the supported range");
-        if let Some(cut) = self.name.find("+T=") {
-            let digest_tag = self
-                .name
-                .rfind('#')
-                .map(|i| self.name[i..].to_string())
-                .unwrap_or_default();
-            self.name = format!("{}+T=1.00{digest_tag}", &self.name[..cut]);
-        }
-        self
-    }
-
     /// sha256 over the artifacts this readout was loaded from; see [`artifact_digest`].
     pub fn digest(&self) -> &str {
         &self.digest
@@ -178,10 +170,6 @@ impl Readout {
 impl Scorer for Readout {
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn max_options(&self) -> usize {
-        Kind::Choice.arity().1
     }
 
     fn score(&self, question: &Question) -> Result<Vec<f64>, ScoreError> {
@@ -278,8 +266,65 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Digest of a readout: sha256 of the lines `"{relative path}\t{sha256 of file}\n"` in
-/// [`ARTIFACTS`] order. `jev_eval.parity.artifact_digest` computes the same value.
+/// Every file the readout consumes, keyed by `/`-separated path relative to `dir`:
+/// [`TOP_FILES`] and all files under `encoder/` (where transformers reads its sidecars).
+/// Other files in the run directory (checkpoints, logs) are not part of the model.
+fn read_artifacts(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    for rel in TOP_FILES {
+        files.insert(rel.to_string(), read(&dir.join(rel))?);
+    }
+    let mut pending = vec![dir.join("encoder")];
+    while let Some(d) = pending.pop() {
+        let entries = std::fs::read_dir(&d).with_context(|| format!("listing {}", d.display()))?;
+        for entry in entries {
+            let path = entry
+                .with_context(|| format!("listing {}", d.display()))?
+                .path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(dir)
+                .with_context(|| format!("{} outside {}", path.display(), dir.display()))?;
+            let rel: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            files.insert(rel.join("/"), read(&path)?);
+        }
+    }
+    for rel in REQUIRED_ENCODER {
+        ensure!(files.contains_key(rel), "{} has no {rel}", dir.display());
+    }
+    Ok(files)
+}
+
+/// The tokenizer contract both languages apply: pairs truncate the state (first segment)
+/// on the right and pad on the right. A `tokenizer_config.json` that asks for anything
+/// else is refused rather than silently overridden.
+fn check_tokenizer_config(json: Option<&[u8]>) -> Result<()> {
+    let Some(json) = json else {
+        return Ok(());
+    };
+    let cfg: serde_json::Value =
+        serde_json::from_slice(json).context("parsing encoder/tokenizer_config.json")?;
+    for key in ["truncation_side", "padding_side"] {
+        match cfg.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) if v == "right" => {}
+            Some(v) => {
+                bail!("encoder/tokenizer_config.json: {key} is {v}, only \"right\" is supported")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Digest of a readout: sha256 of the lines `"{relative path}\t{sha256 of file}\n"` over
+/// the consumed files (see [`read_artifacts`]) in path order.
+/// `jev_eval.parity.artifact_digest` computes the same value.
 pub fn artifact_digest<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
     let manifest: String = files
         .map(|(rel, bytes)| format!("{rel}\t{}\n", sha256_hex(bytes)))
@@ -341,6 +386,73 @@ mod tests {
         assert_eq!(
             sha256_hex(b"x"),
             "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+        );
+    }
+
+    #[test]
+    fn tokenizer_sidecar_must_keep_right_truncation_and_padding() {
+        assert!(check_tokenizer_config(None).is_ok());
+        assert!(
+            check_tokenizer_config(Some(
+                br#"{"truncation_side": "right", "padding_side": "right"}"#
+            ))
+            .is_ok()
+        );
+        assert!(check_tokenizer_config(Some(br#"{"model_max_length": 8192}"#)).is_ok());
+        let err = check_tokenizer_config(Some(br#"{"truncation_side": "left"}"#)).unwrap_err();
+        assert!(err.to_string().contains("truncation_side"));
+        assert!(check_tokenizer_config(Some(br#"{"padding_side": "left"}"#)).is_err());
+        assert!(check_tokenizer_config(Some(b"not json")).is_err());
+    }
+
+    #[test]
+    fn digest_covers_every_encoder_file_and_ignores_the_rest() {
+        let dir = std::env::temp_dir().join(format!("jev-digest-{}", std::process::id()));
+        let write = |rel: &str, body: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, body).expect("write");
+        };
+        for rel in TOP_FILES.iter().chain(REQUIRED_ENCODER.iter()) {
+            write(rel, rel);
+        }
+        write("checkpoint.pt", "training state");
+        let digest = |dir: &Path| {
+            let files = read_artifacts(dir).expect("reads");
+            artifact_digest(files.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
+        };
+        let base = digest(&dir);
+        write("checkpoint.pt", "changed");
+        assert_eq!(digest(&dir), base, "files outside the model must not count");
+        write(
+            "encoder/tokenizer_config.json",
+            r#"{"truncation_side": "right"}"#,
+        );
+        let with_sidecar = digest(&dir);
+        assert_ne!(with_sidecar, base);
+        write(
+            "encoder/tokenizer_config.json",
+            r#"{"truncation_side": "left"}"#,
+        );
+        assert_ne!(digest(&dir), with_sidecar);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn digest_matches_the_python_fixture() {
+        // Same fixture and digest as eval/tests/test_parity.py.
+        let files = [
+            ("encoder/config.json", "c"),
+            ("encoder/model.safetensors", "d"),
+            ("encoder/sub/x.txt", "f"),
+            ("encoder/tokenizer.json", "e"),
+            ("readout.json", "a"),
+            ("readout_head.pt", "b"),
+        ];
+        let d = artifact_digest(files.iter().map(|(k, v)| (*k, v.as_bytes())));
+        assert_eq!(
+            d,
+            "82dfc2657da6274f174e315151cdbc8c9ea24fb8c6355cc937b7f1cf52300f91"
         );
     }
 

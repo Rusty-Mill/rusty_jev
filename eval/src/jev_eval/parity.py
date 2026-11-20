@@ -1,15 +1,14 @@
 """Parity check: do the Rust server's readout predictions match the Python readout's?
 
 Run `jev predict --model DIR --items FILE > rust.jsonl` (serve/), then
-`jev-parity --model DIR --items FILE --rust rust.jsonl`; or the same with `--blend FILE`
-for a fitted blend. A blend's model digest is the sha256 of its blend.json, which in turn
-pins the readout's digest. Both sides call the 35B server, so blend parity also absorbs
-server-side nondeterminism and may need a looser `--tol`.
+`jev-parity --model DIR --items FILE --rust rust.jsonl` from a clean checkout of the same
+commit.
 
 The Rust output opens with a receipt naming the build commit, the readout's artifact
-digest and the items file's sha256. The check refuses to compare unless both digests match
-the files given here and the prediction rows are exactly the items, in file order. It then
-exits 1 when any probability differs by more than `--tol` or any top choice differs.
+digest and the items file's sha256. The check refuses to compare unless the build is this
+clean checkout's HEAD, both digests match the bytes read here, and the prediction rows are
+exactly the items, in file order. It then exits 1 when any probability differs by more
+than `--tol` or any top choice differs.
 
 This measures numerical agreement between two implementations of one model only. It says
 nothing about the model's quality or whether the item set is the right one to judge it on.
@@ -32,23 +31,24 @@ from jev_eval.io import parse_items
 from jev_eval.metrics import Vec, check_distribution, nll
 from jev_eval.schema import Item
 
-# Must match `ARTIFACTS` in serve/jev/src/readout.rs.
-ARTIFACTS = (
-    "readout.json",
-    "readout_head.pt",
-    "encoder/config.json",
-    "encoder/model.safetensors",
-    "encoder/tokenizer.json",
-)
+# Top-level files a readout consumes; everything under encoder/ is consumed too (transformers
+# reads its sidecars from there). Must match `TOP_FILES` in serve/jev/src/readout.rs.
+TOP_FILES = ("readout.json", "readout_head.pt")
 
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def consumed_files(model_dir: Path) -> list[str]:
+    """`/`-separated relative paths of every file the readout consumes, sorted."""
+    encoder = sorted(p.relative_to(model_dir).as_posix() for p in (model_dir / "encoder").rglob("*") if p.is_file())
+    return sorted([*TOP_FILES, *encoder])
+
+
 def artifact_digest(model_dir: Path) -> str:
-    """sha256 of the lines `"{relative path}\\t{sha256 of file}\\n"`, in ARTIFACTS order."""
-    manifest = "".join(f"{rel}\t{sha256_hex((model_dir / rel).read_bytes())}\n" for rel in ARTIFACTS)
+    """sha256 of the lines `"{relative path}\t{sha256 of file}\n"` over `consumed_files`."""
+    manifest = "".join(f"{rel}\t{sha256_hex((model_dir / rel).read_bytes())}\n" for rel in consumed_files(model_dir))
     return sha256_hex(manifest.encode("utf-8"))
 
 
@@ -163,9 +163,7 @@ def compare(items: Sequence[Item], python: Callable[[Item], Vec], rust: Sequence
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    source = ap.add_mutually_exclusive_group(required=True)
-    source.add_argument("--model", type=Path, help="readout directory (as jev-train-readout writes it)")
-    source.add_argument("--blend", type=Path, help="blend.json (as jev-fit-blend writes it)")
+    ap.add_argument("--model", type=Path, required=True, help="readout directory (as jev-train-readout writes it)")
     ap.add_argument("--items", type=Path, required=True)
     ap.add_argument("--rust", type=Path, required=True, help="output of `jev predict`")
     ap.add_argument("--tol", type=float, default=1e-4, help="largest allowed per-probability difference")
@@ -175,26 +173,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     items_bytes = args.items.read_bytes()
     items = parse_items(items_bytes.decode("utf-8"), str(args.items))
     run = load_rust(args.rust)
-    commit = local_build()
-    check_build(run.receipt, commit)
-    kind = "blend" if args.blend else "readout"
-    if run.receipt.get("model_kind") != kind:
-        raise ValueError(f"rust scored a {run.receipt.get('model_kind')}, but --{'blend' if args.blend else 'model'} was given")
-    blend_bytes = args.blend.read_bytes() if args.blend else b""
-    model_digest = sha256_hex(blend_bytes) if args.blend else artifact_digest(args.model)
+    check_build(run.receipt, local_build())
+    model_digest = artifact_digest(args.model)
     items_sha256 = sha256_hex(items_bytes)
     check_binding(run, items, model_digest, items_sha256)
 
-    if args.blend:
-        from jev_eval.blend_file import load_blend
+    from jev_eval.readout import load_predictor  # needs the llm extra
 
-        predictor = load_blend(blend_bytes, args.blend.parent, threads=args.threads)
-    else:
-        from jev_eval.readout import load_predictor  # needs the llm extra
-
-        predictor = load_predictor(args.model, threads=args.threads)
-        if artifact_digest(args.model) != model_digest:
-            raise ValueError(f"readout {args.model} changed while loading")
+    predictor = load_predictor(args.model, threads=args.threads)
+    if artifact_digest(args.model) != model_digest:
+        raise ValueError(f"readout {args.model} changed while loading")
     report = compare(items, predictor.predict, run.probs)
     print(f"rust build {run.receipt.get('git_commit')} (jev {run.receipt.get('jev_version')}), matches this checkout")
     print(f"model digest {model_digest}")

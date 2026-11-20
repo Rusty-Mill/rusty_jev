@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jev_eval.parity import ARTIFACTS, RustRun, artifact_digest, check_binding, compare, load_rust, sha256_hex
+from jev_eval.parity import RustRun, artifact_digest, check_binding, compare, load_rust, sha256_hex
 from jev_eval.schema import Item, Kind
 
 
@@ -100,13 +100,39 @@ def test_load_rust_requires_a_receipt_first(tmp_path: Path) -> None:
     assert loaded.receipt == {"items": 1}
 
 
+# The same fixture and digest appear in serve/jev/src/readout.rs, so both languages agree.
+FIXTURE = {
+    "readout.json": "a",
+    "readout_head.pt": "b",
+    "encoder/config.json": "c",
+    "encoder/model.safetensors": "d",
+    "encoder/tokenizer.json": "e",
+    "encoder/sub/x.txt": "f",
+}
+FIXTURE_DIGEST = "82dfc2657da6274f174e315151cdbc8c9ea24fb8c6355cc937b7f1cf52300f91"
+
+
+def write_fixture(root: Path) -> None:
+    for rel, body in FIXTURE.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(body, encoding="utf-8")
+
+
 def test_artifact_digest_matches_the_rust_manifest(tmp_path: Path) -> None:
-    for rel in ARTIFACTS:
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / rel).write_bytes(rel.encode())
-    manifest = "".join(f"{rel}\t{sha256_hex(rel.encode())}\n" for rel in ARTIFACTS)
-    assert artifact_digest(tmp_path) == sha256_hex(manifest.encode())
+    write_fixture(tmp_path)
+    assert artifact_digest(tmp_path) == FIXTURE_DIGEST
     assert sha256_hex(b"x") == "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+
+
+def test_digest_binds_tokenizer_sidecars_and_ignores_run_files(tmp_path: Path) -> None:
+    write_fixture(tmp_path)
+    (tmp_path / "checkpoint.pt").write_text("training state", encoding="utf-8")
+    assert artifact_digest(tmp_path) == FIXTURE_DIGEST
+    (tmp_path / "encoder/tokenizer_config.json").write_text('{"truncation_side": "right"}', encoding="utf-8")
+    right = artifact_digest(tmp_path)
+    assert right != FIXTURE_DIGEST
+    (tmp_path / "encoder/tokenizer_config.json").write_text('{"truncation_side": "left"}', encoding="utf-8")
+    assert artifact_digest(tmp_path) != right
 
 
 def test_build_identity_must_be_this_clean_checkout() -> None:
@@ -116,3 +142,22 @@ def test_build_identity_must_be_this_clean_checkout() -> None:
     for commit, match in [("abc-dirty", "not a clean commit"), ("unknown", "not a clean commit"), ("def", "not this checkout")]:
         with pytest.raises(ValueError, match=match):
             check_build({"git_commit": commit}, "abc")
+
+
+def test_left_truncation_sidecar_is_refused_by_the_python_loader(tmp_path: Path) -> None:
+    """A real tokenizer with a synthetic tokenizer_config.json asking for left truncation."""
+    transformers = pytest.importorskip("transformers")
+    from jev_eval.readout import hf_tokenizer
+
+    name = "hf-internal-testing/tiny-random-BertModel"
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained(name)
+    except OSError as e:  # no network or hub unavailable
+        pytest.skip(f"hub unavailable: {e}")
+    tok.save_pretrained(tmp_path)
+    sidecar = tmp_path / "tokenizer_config.json"
+    cfg = json.loads(sidecar.read_text(encoding="utf-8"))
+    hf_tokenizer(str(tmp_path), 32)  # the unmodified sidecar loads
+    sidecar.write_text(json.dumps({**cfg, "truncation_side": "left"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="truncation_side is 'left'"):
+        hf_tokenizer(str(tmp_path), 32)

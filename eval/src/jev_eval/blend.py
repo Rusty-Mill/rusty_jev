@@ -13,7 +13,7 @@ from collections.abc import Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from jev_eval.metrics import EPS, Vec, check_distribution
+from jev_eval.metrics import EPS, Vec
 from jev_eval.predictors import Predictor
 from jev_eval.progress import Progress, track
 from jev_eval.schema import Item
@@ -77,8 +77,6 @@ class LogLinearBlend:
     def __init__(self, components: Sequence[Predictor], weights: Sequence[float]) -> None:
         if len(components) != len(weights) or not components:
             raise ValueError("need one weight per component")
-        if not all(np.isfinite(w) for w in weights):
-            raise ValueError(f"blend weights must be finite, got {list(weights)}")
         self._components = list(components)
         self.weights = [float(w) for w in weights]
         parts = "*".join(f"{c.name}^{w:.3f}" for c, w in zip(self._components, self.weights, strict=True))
@@ -94,10 +92,4 @@ class LogLinearBlend:
         return cls(components, list(fit_log_linear(preds, targets)))
 
     def predict(self, item: Item) -> Vec:
-        parts = [c.predict(item) for c in self._components]
-        for component, p in zip(self._components, parts, strict=True):
-            try:
-                check_distribution(np.asarray(p, dtype=np.float64), len(item.options))
-            except ValueError as e:
-                raise ValueError(f"{item.id}: component {component.name} broke the probability contract: {e}") from e
-        return log_linear(parts, self.weights)
+        return log_linear([c.predict(item) for c in self._components], self.weights)

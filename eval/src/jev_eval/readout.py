@@ -277,11 +277,22 @@ def validate(model: Readout, tokenize: Tokenize, val: Sequence[Item]) -> tuple[f
 # ---- Hugging Face wiring: the only part that knows about transformers ----
 
 
+def check_tokenizer_sides(truncation_side: str, padding_side: str) -> None:
+    """The tokenizer contract the Rust server also applies: truncate and pad on the right.
+
+    A tokenizer_config.json asking for anything else is refused, not silently overridden.
+    """
+    for name, side in (("truncation_side", truncation_side), ("padding_side", padding_side)):
+        if side != "right":
+            raise ValueError(f"tokenizer {name} is {side!r}; only 'right' is supported")
+
+
 def hf_tokenizer(model_name: str, max_len: int) -> Tokenize:
     """Pair tokenizer that truncates the state first, keeping the option text whole."""
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_name)
+    check_tokenizer_sides(tok.truncation_side, tok.padding_side)
 
     def tokenize(states: list[str], texts: list[str]) -> dict[str, torch.Tensor]:
         enc = tok(states, texts, truncation="only_first", max_length=max_len, padding=True, return_tensors="pt")

@@ -11,7 +11,7 @@ Plan, in order, each gated on beating the previous step on real decisions:
 | M0 | Eval harness and LLM-logprob baseline | done ([results](docs/results-m0-m1.md)) |
 | M1 | Order-free readout: pretrained encoder scores each option, trained with log loss + Brier | done: acc 0.605 vs TF-IDF 0.493 ([results](docs/results-m0-m1.md)) |
 | M2 | Real decision eval set from your own memories, then readout vs calibrated LoRA | done: M2b blend of readout and all-orders 35B, acc 0.716, NLL 0.801 on 95 reviewed items ([results](docs/results-m2.md)); LoRA dropped |
-| M3 | Rust serving behind a typed API | in progress: readout and readout x 35B blend served from Rust ([serve/](serve/README.md)); readout parity on the 95 passes |
+| M3 | Rust serving behind a typed API | in progress: readout served from Rust ([serve/](serve/README.md)); 35B plug-in and blend next |
 
 ## eval/
 

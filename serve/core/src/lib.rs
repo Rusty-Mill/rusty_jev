@@ -5,12 +5,9 @@
 //! evaluated ones: sorted-sum normalisation, the 1e-12 clip before temperature scaling,
 //! and scoring in text order so the result does not depend on the order options arrive in.
 
-mod blend;
-pub mod letters;
 mod prob;
 mod question;
 
-pub use blend::{Blend, log_linear};
 pub use prob::{SUM_TOL, Temperature, apply_temperature, argmax, check_distribution, softmax};
 pub use question::{InvalidQuestion, Kind, Question};
 
@@ -34,9 +31,6 @@ impl std::error::Error for ScoreError {}
 pub trait Scorer: Send + Sync {
     /// Stable identifier reported with every prediction, e.g. `readout:m2b-readout+T=0.84`.
     fn name(&self) -> &str;
-
-    /// Most options this scorer can handle; larger questions are a client error.
-    fn max_options(&self) -> usize;
 
     /// One probability per option, summing to 1. Callers enforce this with
     /// [`check_distribution`] before trusting the result.

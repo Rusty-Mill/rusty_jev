@@ -17,7 +17,6 @@ jev-train-readout = "jev_eval.train_cli:main"
 jev-build-decisions = "jev_eval.build_decisions:main"
 jev-review = "jev_eval.review:main"
 jev-parity = "jev_eval.parity:main"
-jev-fit-blend = "jev_eval.blend_file:main"
 
 [build-system]
 requires = ["setuptools>=69"]
