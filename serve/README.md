@@ -95,10 +95,15 @@ as `APPROVED_SERVER` in both `serve/jev/src/blend_file.rs` and `jev_eval.blend_f
 `jev-fit-blend`, `jev serve/predict --blend` and `jev-parity --blend` all refuse any other
 URL or model, compared exactly, before sending anything. The build has no TLS transport,
 so no `https` URL is accepted. Changing the destination is a code change for review.
+Transport is direct in both languages: environment proxies (`HTTP_PROXY`, `ALL_PROXY`, …)
+are ignored and redirects are refused, so a request can only reach that URL.
 Loaders in both languages bound the server settings (timeout ≤ 600 s, `top_logprobs`
 1–20, `floor` ≤ 0.01) and check the option-order table against the `orders.orderings`
-contract. Each component's distribution is checked before blending. Each question costs
-up to 24 server calls (every order for up to 4 options, 24 sampled orders above). The
+contract. Each component's distribution is checked before blending. The order cap is at
+most 24 and is checked before any table is read, and a blend.json over 1 MiB is refused
+before parsing. Each item therefore costs at most 26 server calls (every order for up to 4
+options, `max(cap, k)` orders above), and all of an item's calls share a 600 s budget on
+top of the per-request timeout. The
 35B is named by URL and model only, not pinned by content.
 
 ## Parity with the Python readout and blend

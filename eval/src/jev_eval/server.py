@@ -3,12 +3,17 @@
 Asks for one token with `top_logprobs` and reads the probability of each option letter.
 Letters missing from the top-k get a small floor so no option has zero probability.
 Standard library only.
+
+Transport is direct: environment proxies are ignored and redirects are not followed, so
+requests go only to the configured URL. Each item has a total time budget across all its
+order requests (`ITEM_BUDGET_S`), on top of the per-request timeout.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -20,6 +25,22 @@ from jev_eval.llm import LETTERS, ordered_average, render
 from jev_eval.orders import OrderPolicy, PromptMemo
 from jev_eval.metrics import Vec
 from jev_eval.schema import Item
+
+
+# Total seconds one item may spend across all its order requests; must match
+# `ITEM_BUDGET` in serve/jev/src/llm.rs.
+ITEM_BUDGET_S = 600.0
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect; urllib then raises the 3xx as an HTTPError."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+# Direct transport: no environment proxies (an empty ProxyHandler), no redirects.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 @dataclass(frozen=True)
@@ -72,8 +93,12 @@ class ServerLetterLogprob:
         self._cfg = cfg
         self.name = f"server:{cfg.model}:{cfg.policy.tag}"
         self._score = PromptMemo(self._one_order) if cfg.memo else self._one_order
+        self._deadline = math.inf  # set per item by `predict`
 
     def _request(self, prompt: str) -> dict[str, Any]:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"item exceeded its {ITEM_BUDGET_S:.0f}s budget")
         payload = {
             "model": self._cfg.model,
             "messages": [{"role": "user", "content": prompt}],
@@ -90,7 +115,7 @@ class ServerLetterLogprob:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._cfg.timeout_s) as resp:
+            with _DIRECT.open(req, timeout=min(self._cfg.timeout_s, remaining)) as resp:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"server returned {e.code}: {e.read()[:300]!r}") from e
@@ -100,4 +125,8 @@ class ServerLetterLogprob:
         return letter_mass(parse_top_logprobs(body), len(item.options), self._cfg.floor)
 
     def predict(self, item: Item) -> Vec:
-        return ordered_average(item, self._cfg.policy, self._score)
+        self._deadline = time.monotonic() + ITEM_BUDGET_S
+        try:
+            return ordered_average(item, self._cfg.policy, self._score)
+        finally:
+            self._deadline = math.inf

@@ -208,6 +208,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     kind = "blend" if args.blend else "readout"
     if run.receipt.get("model_kind") != kind:
         raise ValueError(f"rust scored a {run.receipt.get('model_kind')}, but --{'blend' if args.blend else 'model'} was given")
+    from jev_eval.blend_file import MAX_BLEND_BYTES  # blend_file imports this module
+
+    if args.blend and args.blend.stat().st_size > MAX_BLEND_BYTES:
+        raise ValueError(f"{args.blend} is larger than {MAX_BLEND_BYTES} bytes")
     blend_bytes = args.blend.read_bytes() if args.blend else b""
     model_digest = sha256_hex(blend_bytes) if args.blend else artifact_digest(args.model)
     items_sha256 = sha256_hex(items_bytes)

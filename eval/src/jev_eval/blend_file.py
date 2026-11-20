@@ -41,6 +41,10 @@ MAX_TIMEOUT_S = 600.0
 MAX_TOP_LOGPROBS = 20
 MAX_STATE_CHARS = 100_000
 MAX_FLOOR = 1e-2
+# Largest order cap; with at most 26 options this bounds every item to 26 server calls.
+MAX_ORDER_CAP = 24
+# Largest blend.json accepted, checked before parsing (a cap-24 file is about 60 KB).
+MAX_BLEND_BYTES = 1 << 20
 # The only 35B server a blend may call, approved by the project owner on 2026-11-20: plain
 # HTTP on the owner's LAN. Must match `APPROVED_SERVER` in serve/jev/src/blend_file.rs.
 APPROVED_SERVER = ("http://192.168.10.104:8080/v1", "qwen3.6-35b-a3b")
@@ -99,8 +103,8 @@ def server_config(section: dict[str, Any]) -> ServerConfig:
         raise ValueError(f"server.max_state_chars must be in 1..{MAX_STATE_CHARS}, got {cfg.max_state_chars}")
     if not 0 < cfg.floor <= MAX_FLOOR:
         raise ValueError(f"server.floor must be in (0, {MAX_FLOOR}], got {cfg.floor}")
-    if cfg.order_cap < 1:
-        raise ValueError("server.order_cap must be positive")
+    if not 1 <= cfg.order_cap <= MAX_ORDER_CAP:
+        raise ValueError(f"server.order_cap must be in 1..{MAX_ORDER_CAP}, got {cfg.order_cap}")
     if section["orderings"] != order_table(cfg.order_cap, cfg.order_seed):
         raise ValueError("blend orderings do not match orders.orderings for its cap and seed")
     return cfg
@@ -112,6 +116,8 @@ def load_blend(data: bytes, base_dir: Path, threads: int = 8) -> LogLinearBlend:
     A relative readout dir is taken relative to `base_dir`. The readout's artifact digest
     is checked before and after loading, so the files loaded are the ones the blend pins.
     """
+    if len(data) > MAX_BLEND_BYTES:
+        raise ValueError(f"blend file is {len(data)} bytes; at most {MAX_BLEND_BYTES}")
     from jev_eval.readout import load_predictor  # needs the llm extra
 
     spec = json.loads(data.decode("utf-8"))
@@ -147,6 +153,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=8)
     args = ap.parse_args(argv)
     check_server(args.base_url, args.model)  # before any item leaves this machine
+    if not 1 <= args.order_cap <= MAX_ORDER_CAP:
+        raise ValueError(f"--order-cap must be in 1..{MAX_ORDER_CAP}, got {args.order_cap}")
 
     from jev_eval.readout import load_predictor  # needs the llm extra
 

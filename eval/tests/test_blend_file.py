@@ -46,6 +46,7 @@ def test_tampered_order_table_is_refused() -> None:
         ("max_state_chars", 0, "max_state_chars"),
         ("floor", 0.0, "floor"),
         ("floor", 0.5, "floor"),
+        ("order_cap", 25, "order_cap"),
     ],
 )
 def test_out_of_range_server_settings_are_refused(field: str, value: float, match: str) -> None:
@@ -78,3 +79,16 @@ def test_fitting_refuses_another_server_before_loading_anything(tmp_path: Path) 
     args = ["--readout", str(tmp_path / "missing"), "--items", str(tmp_path / "missing.jsonl"), "--out", str(tmp_path / "b.json")]
     with pytest.raises(ValueError, match="is approved"):
         main([*args, "--base-url", "http://example.com/v1"])
+
+
+def test_oversized_blend_files_are_refused_before_parsing(tmp_path: Path) -> None:
+    from jev_eval.blend_file import MAX_BLEND_BYTES, load_blend
+
+    with pytest.raises(ValueError, match="at most"):
+        load_blend(b" " * (MAX_BLEND_BYTES + 1), tmp_path)
+
+
+def test_order_cap_past_the_bound_is_refused_before_fitting(tmp_path: Path) -> None:
+    args = ["--readout", str(tmp_path / "missing"), "--items", str(tmp_path / "missing.jsonl"), "--out", str(tmp_path / "b.json")]
+    with pytest.raises(ValueError, match="--order-cap"):
+        main([*args, "--order-cap", "25"])

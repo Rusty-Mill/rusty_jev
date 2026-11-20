@@ -55,3 +55,87 @@ def test_server_predictor_round_trip_and_rotation() -> None:
         assert sent["max_tokens"] == 1 and sent["logprobs"] is True and sent["model"] == "m"
     finally:
         srv.shutdown()
+
+
+class Redirect(BaseHTTPRequestHandler):
+    """Answers every POST with a 307 to `target`; counts the hits it gets."""
+
+    target = ""
+    hits = 0
+
+    def do_POST(self) -> None:  # noqa: N802
+        type(self).hits += 1
+        self.send_response(307)
+        self.send_header("Location", type(self).target)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class Counting(Handler):
+    """The real answer, counting the hits it gets."""
+
+    hits = 0
+
+    def do_POST(self) -> None:  # noqa: N802
+        type(self).hits += 1
+        super().do_POST()
+
+
+def started(handler: type[BaseHTTPRequestHandler]) -> HTTPServer:
+    srv = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+ITEM = Item("x", Kind.NOUL, "s", "q", ("yes", "no"), (1, 0))
+
+
+def test_redirects_are_not_followed() -> None:
+    target, redirect = started(Counting), started(Redirect)
+    Counting.hits = Redirect.hits = 0
+    Redirect.target = f"http://127.0.0.1:{target.server_port}/v1/chat/completions"
+    try:
+        cfg = ServerConfig(base_url=f"http://127.0.0.1:{redirect.server_port}/v1", model="m")
+        with pytest.raises(RuntimeError, match="307"):
+            ServerLetterLogprob(cfg).predict(ITEM)
+        assert Redirect.hits == 1
+        assert Counting.hits == 0, "the redirect target was contacted"
+    finally:
+        target.shutdown()
+        redirect.shutdown()
+
+
+def test_environment_proxies_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proxy named in the environment never sees the request; the server does."""
+    proxy, target = started(Redirect), started(Counting)
+    Redirect.hits = Counting.hits = 0
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_port}")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        cfg = ServerConfig(base_url=f"http://127.0.0.1:{target.server_port}/v1", model="m", rotations=1)
+        ServerLetterLogprob(cfg).predict(ITEM)
+        assert Counting.hits == 1
+        assert Redirect.hits == 0, "the request went through the environment proxy"
+    finally:
+        proxy.shutdown()
+        target.shutdown()
+
+
+def test_a_spent_item_budget_stops_before_any_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jev_eval import server
+
+    target = started(Counting)
+    Counting.hits = 0
+    monkeypatch.setattr(server, "ITEM_BUDGET_S", 0.0)
+    try:
+        cfg = ServerConfig(base_url=f"http://127.0.0.1:{target.server_port}/v1", model="m")
+        with pytest.raises(RuntimeError, match="budget"):
+            ServerLetterLogprob(cfg).predict(ITEM)
+        assert Counting.hits == 0
+    finally:
+        target.shutdown()

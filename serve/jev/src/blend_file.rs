@@ -60,6 +60,10 @@ const MAX_TIMEOUT_S: f64 = 600.0;
 const MAX_TOP_LOGPROBS: u32 = 20;
 const MAX_STATE_CHARS: usize = 100_000;
 const MAX_FLOOR: f64 = 1e-2;
+/// Largest order cap; with at most 26 options this bounds every item to 26 server calls.
+const MAX_ORDER_CAP: usize = 24;
+/// Largest blend.json accepted, checked before parsing (a cap-24 file is about 60 KB).
+const MAX_BLEND_BYTES: u64 = 1 << 20;
 
 /// The only 35B server a blend may call: `(base_url, model)`, approved by the project owner
 /// on 2026-11-20. Plain HTTP on the owner's LAN; the build has no TLS transport, so no
@@ -68,7 +72,20 @@ pub const APPROVED_SERVER: (&str, &str) = ("http://192.168.10.104:8080/v1", "qwe
 
 /// Load `path`; a relative readout `dir` is taken relative to the artifact's directory.
 pub fn load(path: &Path) -> Result<LoadedBlend> {
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .len();
+    ensure!(
+        size <= MAX_BLEND_BYTES,
+        "{} is {size} bytes; a blend file is at most {MAX_BLEND_BYTES}",
+        path.display()
+    );
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BLEND_BYTES,
+        "{} grew past {MAX_BLEND_BYTES} bytes while reading",
+        path.display()
+    );
     let file: BlendFile =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     ensure!(
@@ -125,6 +142,11 @@ fn server_config(s: ServerRef) -> Result<ServerConfig> {
         "server.max_state_chars must be in 1..={MAX_STATE_CHARS}, got {}",
         s.max_state_chars
     );
+    ensure!(
+        (1..=MAX_ORDER_CAP).contains(&s.order_cap),
+        "server.order_cap must be in 1..={MAX_ORDER_CAP}, got {}",
+        s.order_cap
+    );
     let table = s
         .orderings
         .into_iter()
@@ -166,6 +188,38 @@ fn check_server(base_url: &str, model: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_cap_is_bounded_before_any_table_is_read() {
+        let (base_url, model) = APPROVED_SERVER;
+        let server = ServerRef {
+            base_url: base_url.into(),
+            model: model.into(),
+            max_state_chars: 4000,
+            top_logprobs: 20,
+            floor: 1e-6,
+            timeout_s: 300.0,
+            order_cap: MAX_ORDER_CAP + 1,
+            orderings: BTreeMap::new(),
+        };
+        let Err(err) = server_config(server) else {
+            panic!("an order cap past the bound was accepted")
+        };
+        let err = err.to_string();
+        assert!(err.contains("order_cap"), "{err}");
+    }
+
+    #[test]
+    fn oversized_blend_files_are_refused_before_parsing() {
+        let path = std::env::temp_dir().join(format!("jev-big-blend-{}.json", std::process::id()));
+        std::fs::write(&path, vec![b' '; MAX_BLEND_BYTES as usize + 1]).expect("write");
+        let Err(err) = load(&path) else {
+            panic!("an oversized blend file was accepted")
+        };
+        let err = err.to_string();
+        std::fs::remove_file(&path).expect("cleanup");
+        assert!(err.contains("at most"), "{err}");
+    }
 
     #[test]
     fn only_the_approved_server_and_model_are_accepted() {
