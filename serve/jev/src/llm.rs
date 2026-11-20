@@ -393,9 +393,10 @@ mod tests {
 
     #[test]
     fn replay_matches_the_python_golden_file() {
-        let golden: Value =
-            serde_json::from_str(include_str!("../../../eval/tests/fixtures/letter_replay.json"))
-                .expect("golden");
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../../eval/tests/fixtures/letter_replay.json"
+        ))
+        .expect("golden");
         let table: BTreeMap<usize, Vec<Vec<usize>>> = golden["orderings"]
             .as_object()
             .expect("orderings")
