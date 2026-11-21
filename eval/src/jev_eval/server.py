@@ -28,7 +28,7 @@ import numpy as np
 
 from jev_eval.llm import LETTERS, ordered_average, render
 from jev_eval.orders import OrderPolicy, PromptMemo
-from jev_eval.metrics import Vec
+from jev_eval.metrics import Vec, check_distribution
 from jev_eval.schema import Item
 
 
@@ -141,23 +141,17 @@ def letter_mass(top: list[tuple[str, float]], k: int, floor: float) -> Vec:
     for token, logprob in top:
         letter = token.strip()
         if len(letter) == 1 and letter in LETTERS[:k]:
-            try:
-                mass[LETTERS.index(letter)] += math.exp(logprob)
-            except OverflowError as e:
-                raise ValueError(f"logprob {logprob} gives a non-finite probability") from e
+            mass[LETTERS.index(letter)] += math.exp(logprob)
     mass = np.maximum(mass, floor)
-    p = mass / mass.sum()
-    if not np.all(np.isfinite(p)):
-        raise ValueError("top_logprobs give non-finite letter probabilities")
-    return p
+    return mass / mass.sum()
 
 
 def parse_top_logprobs(body: object) -> list[tuple[str, float]]:
     """The first generated token's top-logprobs as (token, logprob) pairs.
 
     Same contract as `parse_top_logprobs` in serve/jev/src/llm.rs: each entry is an
-    object with a numeric `logprob` and an optional string `token` (default ""). Anything
-    else is a ValueError.
+    object with a finite, non-positive numeric `logprob` and an optional string `token`
+    (default ""). Anything else is a ValueError.
     """
     try:
         top = body["choices"][0]["logprobs"]["content"][0]["top_logprobs"]  # type: ignore[index]
@@ -174,7 +168,24 @@ def _entry(entry: object) -> tuple[str, float]:
     token, logprob = entry.get("token", ""), entry.get("logprob")
     if not isinstance(token, str) or isinstance(logprob, bool) or not isinstance(logprob, int | float):
         raise ValueError(f"malformed top_logprobs entry: {json.dumps(entry)[:100]}")
-    return token, float(logprob)
+    try:
+        value = float(logprob)  # a huge JSON integer overflows here
+    except OverflowError as e:
+        raise ValueError(f"top_logprobs logprob out of range: {str(logprob)[:40]}") from e
+    if not math.isfinite(value) or value > 0.0:
+        raise ValueError(f"top_logprobs logprob {value} is not a finite log probability <= 0")
+    return token, value
+
+
+def letter_probabilities(raw: bytes, k: int, floor: float) -> Vec:
+    """A response body as `k` checked letter probabilities, or a ValueError for any bad body."""
+    try:
+        body = json.loads(raw)  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+    except RecursionError as e:  # deeply nested JSON
+        raise ValueError("response JSON nests too deeply") from e
+    p = letter_mass(parse_top_logprobs(body), k, floor)
+    check_distribution(p, k)
+    return p
 
 
 @dataclass(frozen=True)
@@ -191,7 +202,7 @@ class Usage:
     skipped: int = 0  # refused locally before dispatch: the item's budget was spent
     sent: int = 0  # dispatched to the server
     transport_errors: int = 0  # connect, timeout, non-200, oversize or unreadable body
-    invalid_responses: int = 0  # whole body received but not JSON or no top-logprobs list
+    invalid_responses: int = 0  # whole body received but no valid letter distribution
     ok: int = 0  # orders scored
 
 
@@ -242,8 +253,8 @@ class ServerLetterLogprob:
     def _one_order(self, item: Item) -> Vec:
         raw = self._request(render(item, self._cfg.max_state_chars))
         try:
-            p = letter_mass(parse_top_logprobs(json.loads(raw)), len(item.options), self._cfg.floor)
-        except ValueError:  # json.JSONDecodeError and non-finite mass are ValueErrors too
+            p = letter_probabilities(raw, len(item.options), self._cfg.floor)
+        except ValueError:
             self._count("invalid_responses")
             raise
         self._count("ok")  # only once valid probabilities exist

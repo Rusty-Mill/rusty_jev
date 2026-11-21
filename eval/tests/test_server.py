@@ -9,12 +9,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from jev_eval.schema import Item, Kind
+from jev_eval.metrics import check_distribution
 from jev_eval.server import (
     MAX_RESPONSE_BYTES,
     ServerConfig,
     ServerLetterLogprob,
     Usage,
     letter_mass,
+    letter_probabilities,
     parse_top_logprobs,
     post,
     stage_summary,
@@ -286,15 +288,41 @@ def test_a_missing_token_defaults_to_empty_as_in_rust() -> None:
     assert parse_top_logprobs(reply([{"logprob": -1}])) == [("", -1.0)]
 
 
+def _body(top_logprobs_json: str) -> bytes:
+    return (
+        '{"choices":[{"logprobs":{"content":[{"top_logprobs":%s}]}}]}' % top_logprobs_json
+    ).encode()
+
+
 @pytest.mark.parametrize(
-    "top_logprobs",
-    [[{"token": "A", "logprob": "x"}], [{"token": "A", "logprob": 1e6}]],
-    ids=["malformed-entry", "non-finite-mass"],
+    "body",
+    [
+        _body('[{"token": "A", "logprob": "x"}]'),
+        _body('[{"token": "A", "logprob": 0.5}]'),
+        _body('[{"token": "A", "logprob": 1e6}]'),
+        _body('[{"token": "A", "logprob": 1' + "0" * 400 + "}]"),
+        _body('[{"token": "A", "logprob": NaN}]'),
+        _body('[{"token": "A", "logprob": -Infinity}]'),
+        b"[" * 100_000 + b"]" * 100_000,
+        b"\xff not utf-8",
+    ],
+    ids=["malformed", "positive", "overflowing", "huge-int", "nan", "infinite", "deep", "not-utf8"],
 )
-def test_bad_entries_count_as_invalid_never_ok(top_logprobs: object) -> None:
-    data = json.dumps(reply(top_logprobs)).encode()
-    url = raw_server(lambda c: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(data), data)))
+def test_bad_responses_count_as_invalid_never_ok(body: bytes) -> None:
+    def respond(conn: socket.socket) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        conn.shutdown(socket.SHUT_WR)
+        while conn.recv(65536):  # drain, so closing never resets the client mid-read
+            pass
+
+    url = raw_server(respond)
     scorer = ServerLetterLogprob(ServerConfig(base_url=url.removesuffix("/chat/completions"), model="m"))
     with pytest.raises(ValueError):
         scorer.predict(ITEM)
     assert scorer.usage == Usage(order_cap=24, sent=1, invalid_responses=1)
+
+
+def test_letter_probabilities_checks_the_whole_distribution() -> None:
+    p = letter_probabilities(_body('[{"token": " B", "logprob": 0}, {"token": "A", "logprob": -50}]'), 2, 1e-6)
+    check_distribution(p, 2)
+    assert p.argmax() == 1

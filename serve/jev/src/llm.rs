@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use jev_core::letters::{
     MAX_LETTER_OPTIONS, Orderings, all_orders_average, letter_mass, render_prompt,
 };
-use jev_core::{Question, ScoreError, Scorer};
+use jev_core::{Question, ScoreError, Scorer, check_distribution};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -70,16 +70,6 @@ struct Counters {
     ok: AtomicUsize,
 }
 
-/// `p` unchanged if every probability is finite; e.g. a logprob of 1e6 overflows `exp`.
-fn finite(p: Vec<f64>) -> Result<Vec<f64>, ScoreError> {
-    if p.iter().all(|x| x.is_finite()) {
-        return Ok(p);
-    }
-    Err(ScoreError(format!(
-        "top_logprobs give non-finite letter probabilities {p:?}"
-    )))
-}
-
 fn bump(counter: &AtomicUsize) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
@@ -126,7 +116,7 @@ impl ServerScorer {
         let p = serde_json::from_str::<Value>(&text)
             .map_err(|e| ScoreError(format!("response is not JSON: {e}")))
             .and_then(|body| parse_top_logprobs(&body))
-            .and_then(|top| finite(letter_mass(&top, q.options().len(), self.cfg.floor)));
+            .and_then(|top| checked(letter_mass(&top, q.options().len(), self.cfg.floor), q));
         match p {
             Ok(p) => {
                 bump(&self.counters.ok); // only once valid probabilities exist
@@ -225,7 +215,23 @@ fn parse_top_logprobs(body: &Value) -> Result<Vec<(String, f64)>, ScoreError> {
     };
     let entries: Vec<TopLogprob> = serde_json::from_value(top)
         .map_err(|e| ScoreError(format!("malformed top_logprobs: {e}")))?;
+    if let Some(bad) = entries
+        .iter()
+        .find(|t| !t.logprob.is_finite() || t.logprob > 0.0)
+    {
+        return Err(ScoreError(format!(
+            "top_logprobs logprob {} is not a finite log probability <= 0",
+            bad.logprob
+        )));
+    }
     Ok(entries.into_iter().map(|t| (t.token, t.logprob)).collect())
+}
+
+/// `p` unchanged if it is a valid distribution over `q`'s options.
+fn checked(p: Vec<f64>, q: &Question) -> Result<Vec<f64>, ScoreError> {
+    check_distribution(&p, q.options().len())
+        .map_err(|e| ScoreError(format!("letter probabilities are invalid: {e}")))?;
+    Ok(p)
 }
 
 #[cfg(test)]
@@ -281,8 +287,8 @@ mod tests {
         (format!("http://{addr}/v1"), hits)
     }
 
-    /// A well-formed reply whose logprob overflows `exp`, so the letter mass is not finite.
-    const OVERFLOW_REPLY: &str = concat!(
+    /// A well-formed reply whose logprob is positive, so it is no log probability.
+    const POSITIVE_REPLY: &str = concat!(
         "HTTP/1.1 200 OK\r\nContent-Length: 87\r\n\r\n",
         r#"{"choices":[{"logprobs":{"content":[{"top_logprobs":[{"token":"A","logprob":1e6}]}]}}]}"#
     );
@@ -357,12 +363,12 @@ mod tests {
         let (url, _) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
         let bad = scorer(url);
         let _ = bad.one_order(&question(), Instant::now() + ITEM_BUDGET);
-        let (url, _) = serve_once(OVERFLOW_REPLY);
-        let overflow = scorer(url);
-        let err = overflow
+        let (url, _) = serve_once(POSITIVE_REPLY);
+        let positive = scorer(url);
+        let err = positive
             .one_order(&question(), Instant::now() + ITEM_BUDGET)
             .unwrap_err();
-        assert!(err.0.contains("non-finite"), "{}", err.0);
+        assert!(err.0.contains("log probability"), "{}", err.0);
         let usage = |skipped, sent, transport_errors, invalid_responses, ok| Usage {
             order_cap: 1,
             skipped,
@@ -374,7 +380,36 @@ mod tests {
         assert_eq!(s.usage(), usage(1, 2, 0, 0, 2));
         assert_eq!(dead.usage(), usage(0, 1, 1, 0, 0));
         assert_eq!(bad.usage(), usage(0, 1, 0, 1, 0));
-        assert_eq!(overflow.usage(), usage(0, 1, 0, 1, 0));
+        assert_eq!(positive.usage(), usage(0, 1, 0, 1, 0));
+    }
+
+    #[test]
+    fn only_finite_non_positive_logprobs_are_accepted() {
+        let body = |logprob: &str| {
+            format!(
+                r#"{{"choices":[{{"logprobs":{{"content":[{{"top_logprobs":[{{"token":"A","logprob":{logprob}}}]}}]}}}}]}}"#
+            )
+        };
+        let huge_int = format!("1{}", "0".repeat(400));
+        for bad in ["0.5", "1e6", "1e400", huge_int.as_str(), "\"x\""] {
+            let parsed = serde_json::from_str::<Value>(&body(bad))
+                .map_err(|e| ScoreError(e.to_string()))
+                .and_then(|v| parse_top_logprobs(&v));
+            assert!(parsed.is_err(), "{bad} was accepted");
+        }
+        let ok = serde_json::from_str::<Value>(&body("0")).expect("json");
+        assert_eq!(
+            parse_top_logprobs(&ok).expect("valid"),
+            vec![("A".into(), 0.0)]
+        );
+    }
+
+    #[test]
+    fn letter_probabilities_must_form_a_distribution() {
+        let q = question();
+        assert!(checked(vec![0.25, 0.75], &q).is_ok());
+        assert!(checked(vec![1.0], &q).is_err());
+        assert!(checked(vec![f64::NAN, 0.5], &q).is_err());
     }
 
     #[test]
