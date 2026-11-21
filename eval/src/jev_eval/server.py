@@ -139,11 +139,22 @@ def letter_mass(top: list[tuple[str, float]], k: int, floor: float) -> Vec:
     """Probability per option letter from (token, logprob) pairs; tokens may carry spaces."""
     mass = np.full(k, 0.0)
     for token, logprob in top:
-        letter = token.strip()
-        if len(letter) == 1 and letter in LETTERS[:k]:
-            mass[LETTERS.index(letter)] += math.exp(logprob)
+        i = _letter_index(token, k)
+        if i is not None:
+            mass[i] += math.exp(logprob)
     mass = np.maximum(mass, floor)
     return mass / mass.sum()
+
+
+def has_letter(top: list[tuple[str, float]], k: int) -> bool:
+    """Whether any token names one of the first `k` letters; if none does, `letter_mass` is
+    the uniform floor, not scored evidence. As `has_letter` in serve/core/src/letters.rs."""
+    return any(_letter_index(token, k) is not None for token, _ in top)
+
+
+def _letter_index(token: str, k: int) -> int | None:
+    letter = token.strip()
+    return LETTERS.index(letter) if len(letter) == 1 and letter in LETTERS[:k] else None
 
 
 def parse_top_logprobs(body: object) -> list[tuple[str, float]]:
@@ -177,15 +188,17 @@ def _entry(entry: object) -> tuple[str, float]:
     return token, value
 
 
-def letter_probabilities(raw: bytes, k: int, floor: float) -> Vec:
-    """A response body as `k` checked letter probabilities, or a ValueError for any bad body."""
+def letter_probabilities(raw: bytes, k: int, floor: float) -> tuple[Vec, bool]:
+    """A response body as `k` checked letter probabilities and whether any letter was named
+    (see `has_letter`), or a ValueError for any bad body."""
     try:
         body = json.loads(raw)  # JSONDecodeError and UnicodeDecodeError are ValueErrors
     except RecursionError as e:  # deeply nested JSON
         raise ValueError("response JSON nests too deeply") from e
-    p = letter_mass(parse_top_logprobs(body), k, floor)
+    top = parse_top_logprobs(body)
+    p = letter_mass(top, k, floor)
     check_distribution(p, k)
-    return p
+    return p, has_letter(top, k)
 
 
 @dataclass(frozen=True)
@@ -194,7 +207,8 @@ class Usage:
 
     Every order it was asked to score ends in exactly one of `skipped`,
     `transport_errors`, `invalid_responses` or `ok`, and
-    `sent == transport_errors + invalid_responses + ok`. Same fields as `Usage` in
+    `sent == transport_errors + invalid_responses + ok`; `no_letter_mass` is the part of
+    `ok` that is only the uniform floor. Same fields as `Usage` in
     serve/jev/src/llm.rs.
     """
 
@@ -204,6 +218,7 @@ class Usage:
     transport_errors: int = 0  # connect, timeout, non-200, oversize or unreadable body
     invalid_responses: int = 0  # whole body received but no valid letter distribution
     ok: int = 0  # orders scored
+    no_letter_mass: int = 0  # of `ok`: no option letter named, so only the uniform floor
 
 
 def stage_summary(stage: str, started: float, usage: Usage | None, *, failed: bool) -> str:
@@ -253,11 +268,13 @@ class ServerLetterLogprob:
     def _one_order(self, item: Item) -> Vec:
         raw = self._request(render(item, self._cfg.max_state_chars))
         try:
-            p = letter_probabilities(raw, len(item.options), self._cfg.floor)
+            p, lettered = letter_probabilities(raw, len(item.options), self._cfg.floor)
         except ValueError:
             self._count("invalid_responses")
             raise
         self._count("ok")  # only once valid probabilities exist
+        if not lettered:
+            self._count("no_letter_mass")
         return p
 
     def predict(self, item: Item) -> Vec:

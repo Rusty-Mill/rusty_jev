@@ -323,6 +323,15 @@ def test_bad_responses_count_as_invalid_never_ok(body: bytes) -> None:
 
 
 def test_letter_probabilities_checks_the_whole_distribution() -> None:
-    p = letter_probabilities(_body('[{"token": " B", "logprob": 0}, {"token": "A", "logprob": -50}]'), 2, 1e-6)
+    p, lettered = letter_probabilities(_body('[{"token": " B", "logprob": 0}, {"token": "A", "logprob": -50}]'), 2, 1e-6)
     check_distribution(p, 2)
-    assert p.argmax() == 1
+    assert lettered and p.argmax() == 1
+
+
+def test_a_reply_naming_no_letter_is_ok_but_counted_as_floor_only() -> None:
+    body = _body('[{"token": "Z", "logprob": -0.1}, {"token": "AB", "logprob": -0.2}]')
+    url = raw_server(lambda c: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)))
+    scorer = ServerLetterLogprob(ServerConfig(base_url=url.removesuffix("/chat/completions"), model="m"))
+    scorer._deadline = time.monotonic() + 5
+    assert list(scorer._one_order(ITEM)) == pytest.approx([0.5, 0.5])
+    assert scorer.usage == Usage(order_cap=24, sent=1, ok=1, no_letter_mass=1)

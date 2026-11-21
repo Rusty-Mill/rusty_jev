@@ -125,7 +125,9 @@ if the tree had changes), the model kind and digest (readout artifact digest, or
 blend.json sha256), the items file's sha256, the row count, the scoring wall-clock time and, for a blend, the
 35B usage. Usage is counted by the adapter, not observed on the server: every order ends
 in exactly one of `skipped` (refused locally, item budget spent), `transport_errors`,
-`invalid_responses` or `ok`, and `sent` counts dispatched requests. A failed run writes no
+`invalid_responses` or `ok`, and `sent` counts dispatched requests. `ok` needs finite
+logprobs ≤ 0 and a valid letter distribution; `no_letter_mass` counts the `ok` orders
+whose reply named no option letter, so they are only the uniform floor. A failed run writes no
 receipt; it prints the same counts to stderr as `partial_usage`. `jev-fit-blend` and
 `jev-parity` print a one-line stage summary on success and, marked partial, on failure.
 `jev-parity` refuses to compare unless the Rust build is a clean commit equal to its own

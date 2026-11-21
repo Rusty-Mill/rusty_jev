@@ -40,18 +40,29 @@ pub fn render_prompt(q: &Question, max_state_chars: usize) -> String {
 pub fn letter_mass(top: &[(String, f64)], k: usize, floor: f64) -> Vec<f64> {
     let mut mass = vec![0.0; k];
     for (token, logprob) in top {
-        let token = token.trim();
-        let mut chars = token.chars();
-        let (Some(c), None) = (chars.next(), chars.next()) else {
-            continue;
-        };
-        if let Some(i) = LETTERS.chars().take(k).position(|l| l == c) {
+        if let Some(i) = letter_index(token, k) {
             mass[i] += logprob.exp();
         }
     }
     let mass: Vec<f64> = mass.into_iter().map(|m| m.max(floor)).collect();
     let total: f64 = mass.iter().sum();
     mass.into_iter().map(|m| m / total).collect()
+}
+
+/// Whether any top-logprobs token names one of the first `k` letters. When none does,
+/// [`letter_mass`] is the uniform floor, not scored evidence. As `server.has_letter`.
+pub fn has_letter(top: &[(String, f64)], k: usize) -> bool {
+    top.iter()
+        .any(|(token, _)| letter_index(token, k).is_some())
+}
+
+/// Position of `token` (trimmed, one character) among the first `k` letters.
+fn letter_index(token: &str, k: usize) -> Option<usize> {
+    let mut chars = token.trim().chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    LETTERS.chars().take(k).position(|l| l == c)
 }
 
 /// For each option count, the option orders to average over, as positions in text order.
@@ -245,6 +256,11 @@ mod tests {
         ];
         let p = letter_mass(&top, 2, 1e-6);
         assert!((p[0] - 0.6 / 0.9).abs() < 1e-12 && (p[1] - 0.3 / 0.9).abs() < 1e-12);
+        assert!(has_letter(&top, 2));
+        assert!(
+            !has_letter(&top[3..], 2),
+            "C is outside k = 2 and AB is two letters"
+        );
         let floored = letter_mass(&[], 3, 1e-6);
         assert!(floored.iter().all(|x| (x - 1.0 / 3.0).abs() < 1e-12));
     }

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use jev_core::letters::{
-    MAX_LETTER_OPTIONS, Orderings, all_orders_average, letter_mass, render_prompt,
+    MAX_LETTER_OPTIONS, Orderings, all_orders_average, has_letter, letter_mass, render_prompt,
 };
 use jev_core::{Question, ScoreError, Scorer, check_distribution};
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,8 @@ pub struct ServerConfig {
 /// What a server scorer has done so far, counted by this adapter (not observed on the
 /// server): every order it was asked to score ends in exactly one of `skipped`,
 /// `transport_errors`, `invalid_responses` or `ok`, and `sent = transport_errors +
-/// invalid_responses + ok`.
+/// invalid_responses + ok`. `no_letter_mass` is the part of `ok` that is only the
+/// uniform floor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
     /// The orderings table's cap (orders per item for more than 4 options).
@@ -59,6 +60,9 @@ pub struct Usage {
     pub invalid_responses: usize,
     /// Orders scored.
     pub ok: usize,
+    /// Scored orders whose top logprobs named no option letter, so their probabilities
+    /// are the uniform floor rather than evidence.
+    pub no_letter_mass: usize,
 }
 
 #[derive(Default)]
@@ -68,6 +72,7 @@ struct Counters {
     transport_errors: AtomicUsize,
     invalid_responses: AtomicUsize,
     ok: AtomicUsize,
+    no_letter_mass: AtomicUsize,
 }
 
 fn bump(counter: &AtomicUsize) {
@@ -108,18 +113,28 @@ impl ServerScorer {
             transport_errors: c.transport_errors.load(Ordering::Relaxed),
             invalid_responses: c.invalid_responses.load(Ordering::Relaxed),
             ok: c.ok.load(Ordering::Relaxed),
+            no_letter_mass: c.no_letter_mass.load(Ordering::Relaxed),
         }
     }
 
     fn one_order(&self, q: &Question, deadline: Instant) -> Result<Vec<f64>, ScoreError> {
         let text = self.request(&render_prompt(q, self.cfg.max_state_chars), deadline)?;
-        let p = serde_json::from_str::<Value>(&text)
+        let k = q.options().len();
+        let scored = serde_json::from_str::<Value>(&text)
             .map_err(|e| ScoreError(format!("response is not JSON: {e}")))
             .and_then(|body| parse_top_logprobs(&body))
-            .and_then(|top| checked(letter_mass(&top, q.options().len(), self.cfg.floor), q));
-        match p {
-            Ok(p) => {
+            .and_then(|top| {
+                Ok((
+                    checked(letter_mass(&top, k, self.cfg.floor), q)?,
+                    has_letter(&top, k),
+                ))
+            });
+        match scored {
+            Ok((p, lettered)) => {
                 bump(&self.counters.ok); // only once valid probabilities exist
+                if !lettered {
+                    bump(&self.counters.no_letter_mass);
+                }
                 Ok(p)
             }
             Err(e) => {
@@ -376,11 +391,27 @@ mod tests {
             transport_errors,
             invalid_responses,
             ok,
+            no_letter_mass: 0,
         };
         assert_eq!(s.usage(), usage(1, 2, 0, 0, 2));
         assert_eq!(dead.usage(), usage(0, 1, 1, 0, 0));
         assert_eq!(bad.usage(), usage(0, 1, 0, 1, 0));
         assert_eq!(positive.usage(), usage(0, 1, 0, 1, 0));
+    }
+
+    #[test]
+    fn a_reply_naming_no_letter_is_ok_but_counted_as_floor_only() {
+        let (url, _) = serve_once(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 88\r\n\r\n",
+            r#"{"choices":[{"logprobs":{"content":[{"top_logprobs":[{"token":"Z","logprob":-0.1}]}]}}]}"#
+        ));
+        let s = scorer(url);
+        let p = s
+            .one_order(&question(), Instant::now() + ITEM_BUDGET)
+            .expect("floor");
+        assert!(p.iter().all(|x| (x - 0.5).abs() < 1e-12), "{p:?}");
+        let u = s.usage();
+        assert_eq!((u.sent, u.ok, u.no_letter_mass), (1, 1, 1));
     }
 
     #[test]
