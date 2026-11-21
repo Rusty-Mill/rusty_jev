@@ -8,13 +8,14 @@
 //! requests go only to the configured URL. Each item has a total time budget across all of
 //! its order requests ([`ITEM_BUDGET`]), on top of the per-request timeout.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use jev_core::letters::{
     MAX_LETTER_OPTIONS, Orderings, all_orders_average, letter_mass, render_prompt,
 };
 use jev_core::{Question, ScoreError, Scorer};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Total time one item may spend across all its order requests
@@ -39,10 +40,23 @@ pub struct ServerConfig {
     pub tag: String,
 }
 
+/// What a server scorer has spent so far, for receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    /// The orderings table's cap (orders per item for more than 4 options).
+    pub order_cap: usize,
+    /// Requests started, including failed ones.
+    pub attempts: usize,
+    /// Requests that ended in an error (transport, status, body or budget).
+    pub failures: usize,
+}
+
 pub struct ServerScorer {
     cfg: ServerConfig,
     name: String,
     agent: ureq::Agent,
+    attempts: AtomicUsize,
+    failures: AtomicUsize,
 }
 
 impl ServerScorer {
@@ -54,7 +68,22 @@ impl ServerScorer {
             .build()
             .into();
         let name = format!("server:{}:{}", cfg.model, cfg.tag);
-        Self { cfg, name, agent }
+        Self {
+            cfg,
+            name,
+            agent,
+            attempts: AtomicUsize::new(0),
+            failures: AtomicUsize::new(0),
+        }
+    }
+
+    /// Requests made so far, failed ones included.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            order_cap: self.cfg.orderings.cap(),
+            attempts: self.attempts.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+        }
     }
 
     fn one_order(&self, q: &Question, deadline: Instant) -> Result<Vec<f64>, ScoreError> {
@@ -64,6 +93,15 @@ impl ServerScorer {
     }
 
     fn request(&self, prompt: &str, deadline: Instant) -> Result<Value, ScoreError> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        let result = self.send(prompt, deadline);
+        if result.is_err() {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn send(&self, prompt: &str, deadline: Instant) -> Result<Value, ScoreError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(ScoreError(format!(
@@ -253,6 +291,21 @@ mod tests {
             target_hits.load(Ordering::SeqCst),
             0,
             "the redirect target was contacted"
+        );
+    }
+
+    #[test]
+    fn usage_counts_attempts_and_failures() {
+        let s = scorer(replay_server());
+        s.score(&question()).expect("scores");
+        let _ = s.request("p", Instant::now());
+        assert_eq!(
+            s.usage(),
+            Usage {
+                order_cap: 1,
+                attempts: 3,
+                failures: 1
+            }
         );
     }
 

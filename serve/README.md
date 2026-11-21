@@ -122,7 +122,8 @@ jev-parity --model RUN_DIR --items data/decisions-v4/reviewed.jsonl --rust rust.
 
 `jev predict` writes a receipt line first: the git commit it was built from (`-dirty`
 if the tree had changes), the model kind and digest (readout artifact digest, or the
-blend.json sha256), the items file's sha256 and the row count.
+blend.json sha256), the items file's sha256, the row count, the scoring wall-clock time and, for a blend, the
+order cap and the 35B requests made (failed ones included).
 `jev-parity` refuses to compare unless the Rust build is a clean commit equal to its own
 clean checkout's HEAD, both digests match the bytes it reads (the readout digest is also
 rechecked after loading), and the rows are exactly the items in file order. It then fails on any probability more than

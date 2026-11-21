@@ -162,8 +162,19 @@ class ServerLetterLogprob:
         self.name = f"server:{cfg.model}:{cfg.policy.tag}"
         self._score = PromptMemo(self._one_order) if cfg.memo else self._one_order
         self._deadline = math.inf  # set per item by `predict`
+        self.order_cap = cfg.order_cap
+        self.attempts = 0  # requests started, failed ones included
+        self.failures = 0
 
     def _request(self, prompt: str) -> dict[str, Any]:
+        self.attempts += 1
+        try:
+            return self._send(prompt)
+        except Exception:
+            self.failures += 1
+            raise
+
+    def _send(self, prompt: str) -> dict[str, Any]:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError(f"item exceeded its {ITEM_BUDGET_S:.0f}s budget")

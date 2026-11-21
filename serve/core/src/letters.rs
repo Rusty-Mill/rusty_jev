@@ -58,7 +58,10 @@ pub fn letter_mass(top: &[(String, f64)], k: usize, floor: f64) -> Vec<f64> {
 /// Built from the table `jev_eval.orders.orderings` produces, so both languages present
 /// the same prompts in the same sequence.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Orderings(BTreeMap<usize, Vec<Vec<usize>>>);
+pub struct Orderings {
+    table: BTreeMap<usize, Vec<Vec<usize>>>,
+    cap: usize,
+}
 
 impl Orderings {
     /// Validates `table` against the contract of `orders.orderings(k, cap, seed)`:
@@ -83,11 +86,16 @@ impl Orderings {
         for (&k, perms) in &table {
             check_orders(k, perms, cap).map_err(|e| format!("{k} options: {e}"))?;
         }
-        Ok(Self(table))
+        Ok(Self { table, cap })
     }
 
     pub fn get(&self, k: usize) -> Option<&[Vec<usize>]> {
-        self.0.get(&k).map(Vec::as_slice)
+        self.table.get(&k).map(Vec::as_slice)
+    }
+
+    /// The cap the table was validated against.
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 }
 

@@ -223,3 +223,19 @@ def test_oversize_bodies_are_refused_on_success_and_error(status: str) -> None:
 def test_only_plain_http_urls_are_accepted() -> None:
     with pytest.raises(ValueError, match="plain http"):
         post_json("https://127.0.0.1/v1", {}, timeout_s=1.0)
+
+
+def test_usage_counts_attempts_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jev_eval import server
+
+    target = started(Counting)
+    try:
+        cfg = ServerConfig(base_url=f"http://127.0.0.1:{target.server_port}/v1", model="m", rotations=2)
+        scorer = ServerLetterLogprob(cfg)
+        scorer.predict(ITEM)
+        monkeypatch.setattr(server, "ITEM_BUDGET_S", 0.0)
+        with pytest.raises(RuntimeError, match="budget"):
+            scorer.predict(Item("y", Kind.NOUL, "s", "other", ("yes", "no"), (1, 0)))
+        assert (scorer.attempts, scorer.failures) == (3, 1)
+    finally:
+        target.shutdown()

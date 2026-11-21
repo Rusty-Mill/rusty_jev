@@ -25,6 +25,7 @@ import json
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -220,18 +221,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.blend:
         from jev_eval.blend_file import load_blend  # checks the approved server first
 
-        predictor = load_blend(blend_bytes, args.blend.parent, threads=args.threads)
+        predictor, server = load_blend(blend_bytes, args.blend.parent, threads=args.threads)
     else:
         from jev_eval.readout import load_predictor  # needs the llm extra
 
         predictor = load_predictor(args.model, threads=args.threads)
         if artifact_digest(args.model) != model_digest:
             raise ValueError(f"readout {args.model} changed while loading")
+    started = time.monotonic()
     report = compare(items, predictor.predict, run.probs)
+    elapsed = time.monotonic() - started
     print(f"rust build {run.receipt.get('git_commit')} (jev {run.receipt.get('jev_version')}), matches this checkout")
     print(f"model digest {model_digest}")
     print(f"items sha256 {items_sha256}")
     print("\n".join(report.lines()))
+    print(f"python scoring {elapsed:.1f}s; rust {run.receipt.get('elapsed_s')}s")
+    if args.blend:
+        print(f"35B usage: order_cap {server.order_cap} attempts python {server.attempts} (failed {server.failures}), rust {run.receipt.get('llm')}")
     ok = report.ok(args.tol)
     print("PASS" if ok else f"FAIL (tol {args.tol:g})")
     return 0 if ok else 1

@@ -110,8 +110,9 @@ def server_config(section: dict[str, Any]) -> ServerConfig:
     return cfg
 
 
-def load_blend(data: bytes, base_dir: Path, threads: int = 8) -> LogLinearBlend:
-    """The blend that the artifact bytes `data` describe (pass the bytes you hashed).
+def load_blend(data: bytes, base_dir: Path, threads: int = 8) -> tuple[LogLinearBlend, ServerLetterLogprob]:
+    """The blend that the artifact bytes `data` describe (pass the bytes you hashed), and
+    its 35B component (for usage counts).
 
     A relative readout dir is taken relative to `base_dir`. The readout's artifact digest
     is checked before and after loading, so the files loaded are the ones the blend pins.
@@ -138,7 +139,7 @@ def load_blend(data: bytes, base_dir: Path, threads: int = 8) -> LogLinearBlend:
         raise ValueError(f"readout {readout_dir} changed while loading")
     readout.temperature = 1.0  # the blend weights absorb the temperature
     server = ServerLetterLogprob(server_cfg)
-    return LogLinearBlend([readout, server], weights)
+    return LogLinearBlend([readout, server], weights), server
 
 
 def main(argv: Sequence[str] | None = None) -> int:

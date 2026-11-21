@@ -20,6 +20,7 @@ use jev_core::{Scorer, check_distribution};
 use serde::{Deserialize, Serialize};
 
 use crate::http::ScoreRequest;
+use crate::llm::{ServerScorer, Usage};
 use crate::readout::Readout;
 
 const USAGE: &str = "usage:\n  jev serve (--model DIR | --blend FILE) [--addr HOST:PORT]\n  jev predict (--model DIR | --blend FILE) --items FILE.jsonl";
@@ -91,24 +92,39 @@ fn parse(args: &[String]) -> Result<Command> {
     }
 }
 
-/// The scorer for `source` and its digest (readout artifact digest, or the blend file's sha256).
-fn load(source: &Source) -> Result<(Arc<dyn Scorer>, String)> {
+/// A loaded model: the scorer, its digest (readout artifact digest, or the blend file's
+/// sha256) and, for a blend, its 35B component for usage counts.
+struct Loaded {
+    scorer: Arc<dyn Scorer>,
+    digest: String,
+    server: Option<Arc<ServerScorer>>,
+}
+
+fn load(source: &Source) -> Result<Loaded> {
     match source {
         Source::Readout(dir) => {
             let readout = Readout::load(dir)?;
             let digest = readout.digest().to_string();
-            Ok((Arc::new(readout), digest))
+            Ok(Loaded {
+                scorer: Arc::new(readout),
+                digest,
+                server: None,
+            })
         }
         Source::Blend(file) => {
             let loaded = blend_file::load(file)?;
-            Ok((Arc::new(loaded.blend), loaded.digest))
+            Ok(Loaded {
+                scorer: Arc::new(loaded.blend),
+                digest: loaded.digest,
+                server: Some(loaded.server),
+            })
         }
     }
 }
 
 fn serve(source: &Source, addr: &str) -> Result<()> {
     let addr = loopback(addr)?;
-    let (scorer, _) = load(source)?;
+    let scorer = load(source)?.scorer;
     eprintln!("loaded {}", scorer.name());
     let runtime = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     runtime.block_on(async {
@@ -157,6 +173,11 @@ struct Receipt<'a> {
     items_file: String,
     items_sha256: String,
     items: usize,
+    /// Wall-clock seconds spent scoring every item (model loading excluded).
+    elapsed_s: f64,
+    /// For a blend: the order cap and the 35B requests made, failed ones included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llm: Option<Usage>,
 }
 
 #[derive(Serialize)]
@@ -168,10 +189,15 @@ struct Prediction<'a> {
 /// Score every item, then write `{"receipt": …}` and one `{id, probs}` line per item, in
 /// file order. Nothing is written unless every item scores.
 fn predict(source: &Source, items: PathBuf) -> Result<()> {
-    let (scorer, model_digest) = load(source)?;
+    let Loaded {
+        scorer,
+        digest: model_digest,
+        server,
+    } = load(source)?;
     let bytes = std::fs::read(&items).with_context(|| format!("reading {}", items.display()))?;
     let text =
         std::str::from_utf8(&bytes).with_context(|| format!("{} is not UTF-8", items.display()))?;
+    let started = std::time::Instant::now();
     let mut rows = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -210,6 +236,8 @@ fn predict(source: &Source, items: PathBuf) -> Result<()> {
         items_file: items.display().to_string(),
         items_sha256: readout::sha256_hex(&bytes),
         items: rows.len(),
+        elapsed_s: started.elapsed().as_secs_f64(),
+        llm: server.map(|s| s.usage()),
     };
     let mut out = BufWriter::new(std::io::stdout().lock());
     serde_json::to_writer(&mut out, &serde_json::json!({ "receipt": receipt }))?;

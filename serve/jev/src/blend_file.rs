@@ -53,6 +53,8 @@ struct ServerRef {
 pub struct LoadedBlend {
     pub blend: Blend,
     pub digest: String,
+    /// The blend's 35B component, kept for its usage counters.
+    pub server: Arc<ServerScorer>,
 }
 
 /// Bounds every loader enforces (`jev_eval.blend_file` uses the same).
@@ -110,14 +112,15 @@ pub fn load(path: &Path) -> Result<LoadedBlend> {
         );
     }
     check_server(&file.server.base_url, &file.server.model)?;
-    let server = ServerScorer::new(server_config(file.server)?);
+    let server = Arc::new(ServerScorer::new(server_config(file.server)?));
     let [w_readout, w_server] = file.weights;
     let parts: Vec<(Arc<dyn Scorer>, f64)> =
-        vec![(Arc::new(readout), w_readout), (Arc::new(server), w_server)];
+        vec![(Arc::new(readout), w_readout), (server.clone(), w_server)];
     let blend = Blend::new(parts).map_err(anyhow::Error::msg)?;
     Ok(LoadedBlend {
         blend,
         digest: sha256_hex(&bytes),
+        server,
     })
 }
 
