@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,7 @@ from jev_eval.llm import LETTERS
 from jev_eval.metrics import nll
 from jev_eval.orders import orderings
 from jev_eval.parity import artifact_digest, sha256_hex
-from jev_eval.server import ServerConfig, ServerLetterLogprob
+from jev_eval.server import ServerConfig, ServerLetterLogprob, stage_summary
 
 FORMAT = "jev-blend/1"
 # Bounds every loader enforces; `serve/jev/src/blend_file.rs` uses the same.
@@ -164,9 +165,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = ServerConfig(base_url=args.base_url, model=args.model, orders="all", order_cap=args.order_cap, order_seed=args.order_seed)
     items_bytes = args.items.read_bytes()
     items = parse_items(items_bytes.decode("utf-8"), str(args.items))
-    blend = LogLinearBlend.fit([readout, ServerLetterLogprob(cfg)], items)
-    targets = [np.asarray(i.target, dtype=np.float64) for i in items]
-    val_nll = nll([blend.predict(i) for i in items], targets)  # server answers are memoised
+    server = ServerLetterLogprob(cfg)
+    started = time.monotonic()
+    try:
+        blend = LogLinearBlend.fit([readout, server], items)
+        targets = [np.asarray(i.target, dtype=np.float64) for i in items]
+        val_nll = nll([blend.predict(i) for i in items], targets)  # server answers are memoised
+    except BaseException:  # a failed fit still reports what it spent, marked partial
+        print(stage_summary("fit", started, server.usage, failed=True))
+        raise
+    print(stage_summary("fit", started, server.usage, failed=False))
     spec = {
         "format": FORMAT,
         "weights": blend.weights,

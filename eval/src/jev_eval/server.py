@@ -21,7 +21,7 @@ import socket
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -71,8 +71,8 @@ def _read_capped(resp: http.client.HTTPResponse, deadline: float) -> bytes:
     return b"".join(chunks)
 
 
-def post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
-    """POST `payload` to `url` directly and parse the JSON reply, all within `timeout_s`.
+def post(url: str, payload: dict[str, Any], timeout_s: float) -> bytes:
+    """POST `payload` as JSON to `url` directly and return the 200 body, all within `timeout_s`.
 
     The deadline covers connect, sending, response headers and the whole body: connect is
     bounded by the socket timeout, and from then on a watchdog holding the request's own
@@ -108,7 +108,7 @@ def post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, 
             sock.close()
     if resp.status != 200:
         raise RuntimeError(f"server returned {resp.status}: {body[:300]!r}")
-    return json.loads(body)
+    return body
 
 
 @dataclass(frozen=True)
@@ -154,6 +154,31 @@ def parse_top_logprobs(body: dict[str, Any]) -> list[dict[str, Any]]:
         raise ValueError(f"response has no top_logprobs: {json.dumps(body)[:300]}") from e
 
 
+@dataclass(frozen=True)
+class Usage:
+    """What a server scorer has done, counted by this adapter (not observed on the server).
+
+    Every order it was asked to score ends in exactly one of `skipped`,
+    `transport_errors`, `invalid_responses` or `ok`, and
+    `sent == transport_errors + invalid_responses + ok`. Same fields as `Usage` in
+    serve/jev/src/llm.rs.
+    """
+
+    order_cap: int
+    skipped: int = 0  # refused locally before dispatch: the item's budget was spent
+    sent: int = 0  # dispatched to the server
+    transport_errors: int = 0  # connect, timeout, non-200, oversize or unreadable body
+    invalid_responses: int = 0  # whole body received but not JSON or no top-logprobs list
+    ok: int = 0  # orders scored
+
+
+def stage_summary(stage: str, started: float, usage: Usage | None, *, failed: bool) -> str:
+    """One line: a stage's wall-clock time and 35B usage, marked partial if it failed."""
+    label = f"{stage} (partial: run failed)" if failed else stage
+    spent = f"; 35B {asdict(usage)}" if usage is not None else ""
+    return f"{label}: {time.monotonic() - started:.1f}s{spent}"
+
+
 class ServerLetterLogprob:
     """Predictor backed by an OpenAI-compatible chat-completions endpoint."""
 
@@ -162,21 +187,16 @@ class ServerLetterLogprob:
         self.name = f"server:{cfg.model}:{cfg.policy.tag}"
         self._score = PromptMemo(self._one_order) if cfg.memo else self._one_order
         self._deadline = math.inf  # set per item by `predict`
-        self.order_cap = cfg.order_cap
-        self.attempts = 0  # requests started, failed ones included
-        self.failures = 0
+        self.usage = Usage(order_cap=cfg.order_cap)
 
-    def _request(self, prompt: str) -> dict[str, Any]:
-        self.attempts += 1
-        try:
-            return self._send(prompt)
-        except Exception:
-            self.failures += 1
-            raise
+    def _count(self, field: str) -> None:
+        self.usage = replace(self.usage, **{field: getattr(self.usage, field) + 1})
 
-    def _send(self, prompt: str) -> dict[str, Any]:
+    def _request(self, prompt: str) -> bytes:
+        """Dispatch one prompt and return the raw body, unless the item's budget is spent."""
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
+            self._count("skipped")
             raise RuntimeError(f"item exceeded its {ITEM_BUDGET_S:.0f}s budget")
         payload = {
             "model": self._cfg.model,
@@ -189,11 +209,22 @@ class ServerLetterLogprob:
             "chat_template_kwargs": {"enable_thinking": False},
         }
         url = self._cfg.base_url.rstrip("/") + "/chat/completions"
-        return post_json(url, payload, min(self._cfg.timeout_s, remaining))
+        self._count("sent")
+        try:
+            return post(url, payload, min(self._cfg.timeout_s, remaining))
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            self._count("transport_errors")
+            raise
 
     def _one_order(self, item: Item) -> Vec:
-        body = self._request(render(item, self._cfg.max_state_chars))
-        return letter_mass(parse_top_logprobs(body), len(item.options), self._cfg.floor)
+        raw = self._request(render(item, self._cfg.max_state_chars))
+        try:
+            top = parse_top_logprobs(json.loads(raw))
+        except ValueError:  # json.JSONDecodeError is a ValueError too
+            self._count("invalid_responses")
+            raise
+        self._count("ok")
+        return letter_mass(top, len(item.options), self._cfg.floor)
 
     def predict(self, item: Item) -> Vec:
         self._deadline = time.monotonic() + ITEM_BUDGET_S

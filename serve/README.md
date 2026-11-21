@@ -123,7 +123,11 @@ jev-parity --model RUN_DIR --items data/decisions-v4/reviewed.jsonl --rust rust.
 `jev predict` writes a receipt line first: the git commit it was built from (`-dirty`
 if the tree had changes), the model kind and digest (readout artifact digest, or the
 blend.json sha256), the items file's sha256, the row count, the scoring wall-clock time and, for a blend, the
-order cap and the 35B requests made (failed ones included).
+35B usage. Usage is counted by the adapter, not observed on the server: every order ends
+in exactly one of `skipped` (refused locally, item budget spent), `transport_errors`,
+`invalid_responses` or `ok`, and `sent` counts dispatched requests. A failed run writes no
+receipt; it prints the same counts to stderr as `partial_usage`. `jev-fit-blend` and
+`jev-parity` print a one-line stage summary on success and, marked partial, on failure.
 `jev-parity` refuses to compare unless the Rust build is a clean commit equal to its own
 clean checkout's HEAD, both digests match the bytes it reads (the readout digest is also
 rechecked after loading), and the rows are exactly the items in file order. It then fails on any probability more than

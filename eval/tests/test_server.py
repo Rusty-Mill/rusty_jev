@@ -13,9 +13,11 @@ from jev_eval.server import (
     MAX_RESPONSE_BYTES,
     ServerConfig,
     ServerLetterLogprob,
+    Usage,
     letter_mass,
     parse_top_logprobs,
-    post_json,
+    post,
+    stage_summary,
 )
 
 
@@ -210,32 +212,51 @@ def test_the_deadline_covers_headers_and_the_whole_body(respond: Callable[[socke
     url = raw_server(respond)
     start = time.monotonic()
     with pytest.raises(TimeoutError):
-        post_json(url, {}, timeout_s=0.5)
+        post(url, {}, timeout_s=0.5)
     assert time.monotonic() - start < 2.0
 
 
 @pytest.mark.parametrize("status", ["200 OK", "500 Internal Server Error"])
 def test_oversize_bodies_are_refused_on_success_and_error(status: str) -> None:
     with pytest.raises(RuntimeError, match="larger than"):
-        post_json(raw_server(oversize(status)), {}, timeout_s=5.0)
+        post(raw_server(oversize(status)), {}, timeout_s=5.0)
 
 
 def test_only_plain_http_urls_are_accepted() -> None:
     with pytest.raises(ValueError, match="plain http"):
-        post_json("https://127.0.0.1/v1", {}, timeout_s=1.0)
+        post("https://127.0.0.1/v1", {}, timeout_s=1.0)
 
 
-def test_usage_counts_attempts_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_usage_separates_skipped_transport_invalid_and_ok(monkeypatch: pytest.MonkeyPatch) -> None:
     from jev_eval import server
 
-    target = started(Counting)
+    good, bad_body = started(Counting), raw_server(lambda c: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"))
     try:
-        cfg = ServerConfig(base_url=f"http://127.0.0.1:{target.server_port}/v1", model="m", rotations=2)
+        cfg = ServerConfig(base_url=f"http://127.0.0.1:{good.server_port}/v1", model="m", rotations=2)
         scorer = ServerLetterLogprob(cfg)
-        scorer.predict(ITEM)
+        scorer.predict(ITEM)  # two orders scored
         monkeypatch.setattr(server, "ITEM_BUDGET_S", 0.0)
         with pytest.raises(RuntimeError, match="budget"):
             scorer.predict(Item("y", Kind.NOUL, "s", "other", ("yes", "no"), (1, 0)))
-        assert (scorer.attempts, scorer.failures) == (3, 1)
+        assert scorer.usage == Usage(order_cap=24, skipped=1, sent=2, ok=2)
+        monkeypatch.setattr(server, "ITEM_BUDGET_S", 600.0)
+
+        dead = ServerLetterLogprob(ServerConfig(base_url="http://127.0.0.1:9/v1", model="m"))
+        with pytest.raises(OSError):
+            dead.predict(ITEM)
+        assert dead.usage == Usage(order_cap=24, sent=1, transport_errors=1)
+
+        invalid = ServerLetterLogprob(ServerConfig(base_url=bad_body.removesuffix("/chat/completions"), model="m"))
+        with pytest.raises(ValueError, match="top_logprobs"):
+            invalid.predict(ITEM)
+        assert invalid.usage == Usage(order_cap=24, sent=1, invalid_responses=1)
     finally:
-        target.shutdown()
+        good.shutdown()
+
+
+def test_stage_summary_marks_partial_runs() -> None:
+    usage = Usage(order_cap=24, sent=3, ok=2, transport_errors=1)
+    done = stage_summary("fit", time.monotonic(), usage, failed=False)
+    assert done.startswith("fit: ") and "'transport_errors': 1" in done
+    assert stage_summary("fit", time.monotonic(), usage, failed=True).startswith("fit (partial: run failed): ")
+    assert "35B" not in stage_summary("python scoring", time.monotonic(), None, failed=False)

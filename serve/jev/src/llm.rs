@@ -40,23 +40,45 @@ pub struct ServerConfig {
     pub tag: String,
 }
 
-/// What a server scorer has spent so far, for receipts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// What a server scorer has done so far, counted by this adapter (not observed on the
+/// server): every order it was asked to score ends in exactly one of `skipped`,
+/// `transport_errors`, `invalid_responses` or `ok`, and `sent = transport_errors +
+/// invalid_responses + ok`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
     /// The orderings table's cap (orders per item for more than 4 options).
     pub order_cap: usize,
-    /// Requests started, including failed ones.
-    pub attempts: usize,
-    /// Requests that ended in an error (transport, status, body or budget).
-    pub failures: usize,
+    /// Orders refused locally before dispatch because the item's budget was spent.
+    pub skipped: usize,
+    /// Requests dispatched to the server.
+    pub sent: usize,
+    /// Dispatched requests that failed in transport: connect, timeout, non-2xx status,
+    /// oversize or unreadable body.
+    pub transport_errors: usize,
+    /// Bodies received whole but not usable: not JSON, or no top-logprobs list.
+    pub invalid_responses: usize,
+    /// Orders scored.
+    pub ok: usize,
+}
+
+#[derive(Default)]
+struct Counters {
+    skipped: AtomicUsize,
+    sent: AtomicUsize,
+    transport_errors: AtomicUsize,
+    invalid_responses: AtomicUsize,
+    ok: AtomicUsize,
+}
+
+fn bump(counter: &AtomicUsize) {
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 pub struct ServerScorer {
     cfg: ServerConfig,
     name: String,
     agent: ureq::Agent,
-    attempts: AtomicUsize,
-    failures: AtomicUsize,
+    counters: Counters,
 }
 
 impl ServerScorer {
@@ -72,43 +94,56 @@ impl ServerScorer {
             cfg,
             name,
             agent,
-            attempts: AtomicUsize::new(0),
-            failures: AtomicUsize::new(0),
+            counters: Counters::default(),
         }
     }
 
-    /// Requests made so far, failed ones included.
+    /// Counts so far; see [`Usage`].
     pub fn usage(&self) -> Usage {
+        let c = &self.counters;
         Usage {
             order_cap: self.cfg.orderings.cap(),
-            attempts: self.attempts.load(Ordering::Relaxed),
-            failures: self.failures.load(Ordering::Relaxed),
+            skipped: c.skipped.load(Ordering::Relaxed),
+            sent: c.sent.load(Ordering::Relaxed),
+            transport_errors: c.transport_errors.load(Ordering::Relaxed),
+            invalid_responses: c.invalid_responses.load(Ordering::Relaxed),
+            ok: c.ok.load(Ordering::Relaxed),
         }
     }
 
     fn one_order(&self, q: &Question, deadline: Instant) -> Result<Vec<f64>, ScoreError> {
-        let body = self.request(&render_prompt(q, self.cfg.max_state_chars), deadline)?;
-        let top = parse_top_logprobs(&body)?;
-        Ok(letter_mass(&top, q.options().len(), self.cfg.floor))
-    }
-
-    fn request(&self, prompt: &str, deadline: Instant) -> Result<Value, ScoreError> {
-        self.attempts.fetch_add(1, Ordering::Relaxed);
-        let result = self.send(prompt, deadline);
-        if result.is_err() {
-            self.failures.fetch_add(1, Ordering::Relaxed);
+        let text = self.request(&render_prompt(q, self.cfg.max_state_chars), deadline)?;
+        let top = serde_json::from_str::<Value>(&text)
+            .map_err(|e| ScoreError(format!("response is not JSON: {e}")))
+            .and_then(|body| parse_top_logprobs(&body));
+        match top {
+            Ok(top) => {
+                bump(&self.counters.ok);
+                Ok(letter_mass(&top, q.options().len(), self.cfg.floor))
+            }
+            Err(e) => {
+                bump(&self.counters.invalid_responses);
+                Err(e)
+            }
         }
-        result
     }
 
-    fn send(&self, prompt: &str, deadline: Instant) -> Result<Value, ScoreError> {
+    /// Dispatch one prompt and return the raw body, unless the item's budget is spent.
+    fn request(&self, prompt: &str, deadline: Instant) -> Result<String, ScoreError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            bump(&self.counters.skipped);
             return Err(ScoreError(format!(
                 "item exceeded its {}s budget",
                 ITEM_BUDGET.as_secs()
             )));
         }
+        bump(&self.counters.sent);
+        self.send(prompt, self.cfg.timeout.min(remaining))
+            .inspect_err(|_| bump(&self.counters.transport_errors))
+    }
+
+    fn send(&self, prompt: &str, timeout: Duration) -> Result<String, ScoreError> {
         let payload = json!({
             "model": self.cfg.model,
             "messages": [{"role": "user", "content": prompt}],
@@ -127,7 +162,7 @@ impl ServerScorer {
             .agent
             .post(&url)
             .config()
-            .timeout_global(Some(self.cfg.timeout.min(remaining)))
+            .timeout_global(Some(timeout))
             .build()
             .send_json(&payload)
             .map_err(|e| ScoreError(format!("{url}: {e}")))?;
@@ -139,7 +174,7 @@ impl ServerScorer {
             .body_mut()
             .with_config()
             .limit(MAX_RESPONSE_BYTES)
-            .read_json::<Value>()
+            .read_to_string()
             .map_err(|e| ScoreError(format!("{url}: {e}")))
     }
 }
@@ -295,18 +330,27 @@ mod tests {
     }
 
     #[test]
-    fn usage_counts_attempts_and_failures() {
+    fn usage_separates_skipped_transport_invalid_and_ok() {
+        // Two scored orders, then one order each skipped, failed in transport and invalid.
         let s = scorer(replay_server());
         s.score(&question()).expect("scores");
-        let _ = s.request("p", Instant::now());
-        assert_eq!(
-            s.usage(),
-            Usage {
-                order_cap: 1,
-                attempts: 3,
-                failures: 1
-            }
-        );
+        let _ = s.one_order(&question(), Instant::now());
+        let dead = scorer("http://127.0.0.1:9/v1".into());
+        let _ = dead.one_order(&question(), Instant::now() + ITEM_BUDGET);
+        let (url, _) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        let bad = scorer(url);
+        let _ = bad.one_order(&question(), Instant::now() + ITEM_BUDGET);
+        let usage = |skipped, sent, transport_errors, invalid_responses, ok| Usage {
+            order_cap: 1,
+            skipped,
+            sent,
+            transport_errors,
+            invalid_responses,
+            ok,
+        };
+        assert_eq!(s.usage(), usage(1, 2, 0, 0, 2));
+        assert_eq!(dead.usage(), usage(0, 1, 1, 0, 0));
+        assert_eq!(bad.usage(), usage(0, 1, 0, 1, 0));
     }
 
     #[test]

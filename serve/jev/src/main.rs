@@ -12,7 +12,7 @@ mod readout;
 
 use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -198,6 +198,49 @@ fn predict(source: &Source, items: PathBuf) -> Result<()> {
     let text =
         std::str::from_utf8(&bytes).with_context(|| format!("{} is not UTF-8", items.display()))?;
     let started = std::time::Instant::now();
+    let scored = score_items(scorer.as_ref(), text, &items);
+    let elapsed_s = started.elapsed().as_secs_f64();
+    let usage = server.as_ref().map(|s| s.usage());
+    let rows = match scored {
+        Ok(rows) => rows,
+        Err(e) => {
+            // A failed run writes no receipt; its partial usage goes to stderr, labelled.
+            let partial =
+                serde_json::json!({"partial_usage": {"elapsed_s": elapsed_s, "llm": usage}});
+            eprintln!("{partial}");
+            return Err(e);
+        }
+    };
+    let receipt = Receipt {
+        jev_version: env!("CARGO_PKG_VERSION"),
+        git_commit: env!("JEV_GIT_COMMIT"),
+        model_kind: match source {
+            Source::Readout(_) => "readout",
+            Source::Blend(_) => "blend",
+        },
+        model_path: match source {
+            Source::Readout(p) | Source::Blend(p) => p.display().to_string(),
+        },
+        model_name: scorer.name(),
+        model_digest: &model_digest,
+        items_file: items.display().to_string(),
+        items_sha256: readout::sha256_hex(&bytes),
+        items: rows.len(),
+        elapsed_s,
+        llm: usage,
+    };
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer(&mut out, &serde_json::json!({ "receipt": receipt }))?;
+    out.write_all(b"\n")?;
+    for (id, probs) in rows {
+        serde_json::to_writer(&mut out, &Prediction { id: &id, probs })?;
+        out.write_all(b"\n")?;
+    }
+    out.flush().context("writing predictions")
+}
+
+/// Score every non-blank line of `text` in file order; the first failure stops the run.
+fn score_items(scorer: &dyn Scorer, text: &str, items: &Path) -> Result<Vec<(String, Vec<f64>)>> {
     let mut rows = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -221,32 +264,7 @@ fn predict(source: &Source, items: PathBuf) -> Result<()> {
             .with_context(|| format!("item {}: probability contract", item.id))?;
         rows.push((item.id, probs));
     }
-    let receipt = Receipt {
-        jev_version: env!("CARGO_PKG_VERSION"),
-        git_commit: env!("JEV_GIT_COMMIT"),
-        model_kind: match source {
-            Source::Readout(_) => "readout",
-            Source::Blend(_) => "blend",
-        },
-        model_path: match source {
-            Source::Readout(p) | Source::Blend(p) => p.display().to_string(),
-        },
-        model_name: scorer.name(),
-        model_digest: &model_digest,
-        items_file: items.display().to_string(),
-        items_sha256: readout::sha256_hex(&bytes),
-        items: rows.len(),
-        elapsed_s: started.elapsed().as_secs_f64(),
-        llm: server.map(|s| s.usage()),
-    };
-    let mut out = BufWriter::new(std::io::stdout().lock());
-    serde_json::to_writer(&mut out, &serde_json::json!({ "receipt": receipt }))?;
-    out.write_all(b"\n")?;
-    for (id, probs) in rows {
-        serde_json::to_writer(&mut out, &Prediction { id: &id, probs })?;
-        out.write_all(b"\n")?;
-    }
-    out.flush().context("writing predictions")
+    Ok(rows)
 }
 
 #[cfg(test)]
