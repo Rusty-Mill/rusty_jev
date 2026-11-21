@@ -26,7 +26,7 @@ def top(**probs: float) -> list[dict[str, object]]:
 
 
 def test_letter_mass_merges_spaced_tokens_and_floors_missing() -> None:
-    entries = top(A=0.5, B=0.2) + [{"token": " A", "logprob": math.log(0.1)}, {"token": "Z", "logprob": 0.0}]
+    entries = [("A", math.log(0.5)), ("B", math.log(0.2)), (" A", math.log(0.1)), ("Z", 0.0)]
     p = letter_mass(entries, 3, floor=1e-6)
     assert p[0] == pytest.approx(0.6 / 0.8, rel=1e-4)
     assert p[2] > 0
@@ -260,3 +260,41 @@ def test_stage_summary_marks_partial_runs() -> None:
     assert done.startswith("fit: ") and "'transport_errors': 1" in done
     assert stage_summary("fit", time.monotonic(), usage, failed=True).startswith("fit (partial: run failed): ")
     assert "35B" not in stage_summary("python scoring", time.monotonic(), None, failed=False)
+
+
+def reply(top_logprobs: object) -> dict[str, object]:
+    return {"choices": [{"logprobs": {"content": [{"top_logprobs": top_logprobs}]}}]}
+
+
+@pytest.mark.parametrize(
+    "top_logprobs",
+    [
+        "A",
+        ["A"],
+        [{"token": "A"}],
+        [{"token": "A", "logprob": "-0.1"}],
+        [{"token": "A", "logprob": True}],
+        [{"token": 1, "logprob": -0.1}],
+    ],
+)
+def test_malformed_entries_are_refused(top_logprobs: object) -> None:
+    with pytest.raises(ValueError, match="malformed"):
+        parse_top_logprobs(reply(top_logprobs))
+
+
+def test_a_missing_token_defaults_to_empty_as_in_rust() -> None:
+    assert parse_top_logprobs(reply([{"logprob": -1}])) == [("", -1.0)]
+
+
+@pytest.mark.parametrize(
+    "top_logprobs",
+    [[{"token": "A", "logprob": "x"}], [{"token": "A", "logprob": 1e6}]],
+    ids=["malformed-entry", "non-finite-mass"],
+)
+def test_bad_entries_count_as_invalid_never_ok(top_logprobs: object) -> None:
+    data = json.dumps(reply(top_logprobs)).encode()
+    url = raw_server(lambda c: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(data), data)))
+    scorer = ServerLetterLogprob(ServerConfig(base_url=url.removesuffix("/chat/completions"), model="m"))
+    with pytest.raises(ValueError):
+        scorer.predict(ITEM)
+    assert scorer.usage == Usage(order_cap=24, sent=1, invalid_responses=1)

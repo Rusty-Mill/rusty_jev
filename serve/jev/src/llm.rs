@@ -70,6 +70,16 @@ struct Counters {
     ok: AtomicUsize,
 }
 
+/// `p` unchanged if every probability is finite; e.g. a logprob of 1e6 overflows `exp`.
+fn finite(p: Vec<f64>) -> Result<Vec<f64>, ScoreError> {
+    if p.iter().all(|x| x.is_finite()) {
+        return Ok(p);
+    }
+    Err(ScoreError(format!(
+        "top_logprobs give non-finite letter probabilities {p:?}"
+    )))
+}
+
 fn bump(counter: &AtomicUsize) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
@@ -113,13 +123,14 @@ impl ServerScorer {
 
     fn one_order(&self, q: &Question, deadline: Instant) -> Result<Vec<f64>, ScoreError> {
         let text = self.request(&render_prompt(q, self.cfg.max_state_chars), deadline)?;
-        let top = serde_json::from_str::<Value>(&text)
+        let p = serde_json::from_str::<Value>(&text)
             .map_err(|e| ScoreError(format!("response is not JSON: {e}")))
-            .and_then(|body| parse_top_logprobs(&body));
-        match top {
-            Ok(top) => {
-                bump(&self.counters.ok);
-                Ok(letter_mass(&top, q.options().len(), self.cfg.floor))
+            .and_then(|body| parse_top_logprobs(&body))
+            .and_then(|top| finite(letter_mass(&top, q.options().len(), self.cfg.floor)));
+        match p {
+            Ok(p) => {
+                bump(&self.counters.ok); // only once valid probabilities exist
+                Ok(p)
             }
             Err(e) => {
                 bump(&self.counters.invalid_responses);
@@ -270,6 +281,12 @@ mod tests {
         (format!("http://{addr}/v1"), hits)
     }
 
+    /// A well-formed reply whose logprob overflows `exp`, so the letter mass is not finite.
+    const OVERFLOW_REPLY: &str = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 87\r\n\r\n",
+        r#"{"choices":[{"logprobs":{"content":[{"top_logprobs":[{"token":"A","logprob":1e6}]}]}}]}"#
+    );
+
     fn scorer(base_url: String) -> ServerScorer {
         // Cap 1: each option count gets just its k cyclic rotations.
         let table: BTreeMap<usize, Vec<Vec<usize>>> = (2..=MAX_LETTER_OPTIONS)
@@ -340,6 +357,12 @@ mod tests {
         let (url, _) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
         let bad = scorer(url);
         let _ = bad.one_order(&question(), Instant::now() + ITEM_BUDGET);
+        let (url, _) = serve_once(OVERFLOW_REPLY);
+        let overflow = scorer(url);
+        let err = overflow
+            .one_order(&question(), Instant::now() + ITEM_BUDGET)
+            .unwrap_err();
+        assert!(err.0.contains("non-finite"), "{}", err.0);
         let usage = |skipped, sent, transport_errors, invalid_responses, ok| Usage {
             order_cap: 1,
             skipped,
@@ -351,6 +374,7 @@ mod tests {
         assert_eq!(s.usage(), usage(1, 2, 0, 0, 2));
         assert_eq!(dead.usage(), usage(0, 1, 1, 0, 0));
         assert_eq!(bad.usage(), usage(0, 1, 0, 1, 0));
+        assert_eq!(overflow.usage(), usage(0, 1, 0, 1, 0));
     }
 
     #[test]

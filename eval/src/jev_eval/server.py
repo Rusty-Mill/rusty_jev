@@ -135,23 +135,46 @@ class ServerConfig:
         return OrderPolicy(self.orders, self.rotations, self.order_cap, self.order_seed)
 
 
-def letter_mass(top: list[dict[str, Any]], k: int, floor: float) -> Vec:
-    """Probability per option letter from a top-logprobs list; tokens may carry spaces."""
+def letter_mass(top: list[tuple[str, float]], k: int, floor: float) -> Vec:
+    """Probability per option letter from (token, logprob) pairs; tokens may carry spaces."""
     mass = np.full(k, 0.0)
-    for entry in top:
-        token = str(entry.get("token", "")).strip()
-        if len(token) == 1 and token in LETTERS[:k]:
-            mass[LETTERS.index(token)] += math.exp(float(entry["logprob"]))
+    for token, logprob in top:
+        letter = token.strip()
+        if len(letter) == 1 and letter in LETTERS[:k]:
+            try:
+                mass[LETTERS.index(letter)] += math.exp(logprob)
+            except OverflowError as e:
+                raise ValueError(f"logprob {logprob} gives a non-finite probability") from e
     mass = np.maximum(mass, floor)
-    return mass / mass.sum()
+    p = mass / mass.sum()
+    if not np.all(np.isfinite(p)):
+        raise ValueError("top_logprobs give non-finite letter probabilities")
+    return p
 
 
-def parse_top_logprobs(body: dict[str, Any]) -> list[dict[str, Any]]:
-    """The first generated token's top-logprobs list from a chat-completions response."""
+def parse_top_logprobs(body: object) -> list[tuple[str, float]]:
+    """The first generated token's top-logprobs as (token, logprob) pairs.
+
+    Same contract as `parse_top_logprobs` in serve/jev/src/llm.rs: each entry is an
+    object with a numeric `logprob` and an optional string `token` (default ""). Anything
+    else is a ValueError.
+    """
     try:
-        return list(body["choices"][0]["logprobs"]["content"][0]["top_logprobs"])
+        top = body["choices"][0]["logprobs"]["content"][0]["top_logprobs"]  # type: ignore[index]
     except (KeyError, IndexError, TypeError) as e:
         raise ValueError(f"response has no top_logprobs: {json.dumps(body)[:300]}") from e
+    if not isinstance(top, list):
+        raise ValueError(f"malformed top_logprobs: not a list: {json.dumps(top)[:300]}")
+    return [_entry(e) for e in top]
+
+
+def _entry(entry: object) -> tuple[str, float]:
+    if not isinstance(entry, dict):
+        raise ValueError(f"malformed top_logprobs entry: {json.dumps(entry)[:100]}")
+    token, logprob = entry.get("token", ""), entry.get("logprob")
+    if not isinstance(token, str) or isinstance(logprob, bool) or not isinstance(logprob, int | float):
+        raise ValueError(f"malformed top_logprobs entry: {json.dumps(entry)[:100]}")
+    return token, float(logprob)
 
 
 @dataclass(frozen=True)
@@ -219,12 +242,12 @@ class ServerLetterLogprob:
     def _one_order(self, item: Item) -> Vec:
         raw = self._request(render(item, self._cfg.max_state_chars))
         try:
-            top = parse_top_logprobs(json.loads(raw))
-        except ValueError:  # json.JSONDecodeError is a ValueError too
+            p = letter_mass(parse_top_logprobs(json.loads(raw)), len(item.options), self._cfg.floor)
+        except ValueError:  # json.JSONDecodeError and non-finite mass are ValueErrors too
             self._count("invalid_responses")
             raise
-        self._count("ok")
-        return letter_mass(top, len(item.options), self._cfg.floor)
+        self._count("ok")  # only once valid probabilities exist
+        return p
 
     def predict(self, item: Item) -> Vec:
         self._deadline = time.monotonic() + ITEM_BUDGET_S
