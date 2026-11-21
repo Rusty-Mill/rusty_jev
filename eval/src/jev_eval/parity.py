@@ -1,8 +1,11 @@
-"""Parity check: do the Rust server's readout predictions match the Python readout's?
+"""Parity check: do the Rust server's predictions match the Python implementation's?
 
 Run `jev predict --model DIR --items FILE > rust.jsonl` (serve/), then
 `jev-parity --model DIR --items FILE --rust rust.jsonl` from a clean checkout of the same
-commit.
+commit; or the same with `--blend FILE` for a fitted blend. A blend's model digest is the
+sha256 of its blend.json, which in turn pins the readout's digest and may only name the
+approved 35B server (`blend_file.APPROVED_SERVER`). Both sides call that server, so blend
+parity also absorbs server-side nondeterminism and may need a looser `--tol`.
 
 The Rust output opens with a receipt naming the build commit, the readout's artifact
 digest and the items file's sha256. The check refuses to compare unless the build is this
@@ -22,6 +25,7 @@ import json
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +35,7 @@ import numpy as np
 from jev_eval.io import parse_items
 from jev_eval.metrics import Vec, check_distribution, nll
 from jev_eval.schema import Item
+from jev_eval.server import stage_summary
 
 # Top-level files a readout consumes; everything under encoder/ is consumed too (transformers
 # reads its sidecars from there). Must match `TOP_FILES` in serve/jev/src/readout.rs.
@@ -189,7 +194,9 @@ def compare(items: Sequence[Item], python: Callable[[Item], Vec], rust: Sequence
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--model", type=Path, required=True, help="readout directory (as jev-train-readout writes it)")
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--model", type=Path, help="readout directory (as jev-train-readout writes it)")
+    source.add_argument("--blend", type=Path, help="blend.json (as jev-fit-blend writes it)")
     ap.add_argument("--items", type=Path, required=True)
     ap.add_argument("--rust", type=Path, required=True, help="output of `jev predict`")
     ap.add_argument("--tol", type=float, default=1e-4, help="largest allowed per-probability difference")
@@ -200,20 +207,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     items = parse_items(items_bytes.decode("utf-8"), str(args.items))
     run = load_rust(args.rust)
     check_build(run.receipt, local_build())
-    model_digest = artifact_digest(args.model)
+    kind = "blend" if args.blend else "readout"
+    if run.receipt.get("model_kind") != kind:
+        raise ValueError(f"rust scored a {run.receipt.get('model_kind')}, but --{'blend' if args.blend else 'model'} was given")
+    from jev_eval.blend_file import MAX_BLEND_BYTES  # blend_file imports this module
+
+    if args.blend and args.blend.stat().st_size > MAX_BLEND_BYTES:
+        raise ValueError(f"{args.blend} is larger than {MAX_BLEND_BYTES} bytes")
+    blend_bytes = args.blend.read_bytes() if args.blend else b""
+    model_digest = sha256_hex(blend_bytes) if args.blend else artifact_digest(args.model)
     items_sha256 = sha256_hex(items_bytes)
     check_binding(run, items, model_digest, items_sha256)
 
-    from jev_eval.readout import load_predictor  # needs the llm extra
+    if args.blend:
+        from jev_eval.blend_file import load_blend  # checks the approved server first
 
-    predictor = load_predictor(args.model, threads=args.threads)
-    if artifact_digest(args.model) != model_digest:
-        raise ValueError(f"readout {args.model} changed while loading")
-    report = compare(items, predictor.predict, run.probs)
+        predictor, server = load_blend(blend_bytes, args.blend.parent, threads=args.threads)
+    else:
+        from jev_eval.readout import load_predictor  # needs the llm extra
+
+        predictor = load_predictor(args.model, threads=args.threads)
+        if artifact_digest(args.model) != model_digest:
+            raise ValueError(f"readout {args.model} changed while loading")
+    started = time.monotonic()
+    try:
+        report = compare(items, predictor.predict, run.probs)
+    except BaseException:  # a failed comparison still reports what it spent, marked partial
+        print(stage_summary("python scoring", started, server.usage if args.blend else None, failed=True))
+        raise
+    print(stage_summary("python scoring", started, server.usage if args.blend else None, failed=False))
     print(f"rust build {run.receipt.get('git_commit')} (jev {run.receipt.get('jev_version')}), matches this checkout")
     print(f"model digest {model_digest}")
     print(f"items sha256 {items_sha256}")
     print("\n".join(report.lines()))
+    print(f"rust scoring (receipt): {run.receipt.get('elapsed_s')}s" + (f"; 35B {run.receipt.get('llm')}" if args.blend else ""))
     ok = report.ok(args.tol)
     print("PASS" if ok else f"FAIL (tol {args.tol:g})")
     return 0 if ok else 1

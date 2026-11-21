@@ -2,6 +2,8 @@ import math
 
 import pytest
 
+from jev_eval.server import parse_top_logprobs
+
 from jev_eval import grade as g
 from jev_eval.schema import Item, Kind
 
@@ -27,7 +29,7 @@ def test_prompts_carry_memory_item_and_criteria_and_truncate() -> None:
 
 
 def test_p_yes_renormalises_over_yes_and_no_ignoring_case_and_space() -> None:
-    top = body(**{" Yes": 0.3, "no": 0.1, "Maybe": 0.5})["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+    top = parse_top_logprobs(body(**{" Yes": 0.3, "no": 0.1, "Maybe": 0.5}))
     assert g.p_yes(top) == pytest.approx(0.75)
     assert g.p_yes([]) == pytest.approx(0.5)
 

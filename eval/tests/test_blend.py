@@ -63,3 +63,28 @@ def test_blend_predictor_fit_and_name() -> None:
     blend = LogLinearBlend.fit([Fixed("a", [0.6, 0.4]), Fixed("b", [0.5, 0.5])], held)
     assert blend.name.startswith("blend:a^")
     assert blend.predict(held[0])[0] == pytest.approx(0.75, abs=0.01)  # matches the 3:1 base rate
+
+
+class _Fixed:
+    def __init__(self, name: str, p: list[float]) -> None:
+        self.name = name
+        self._p = np.array(p)
+
+    def predict(self, item: Item) -> Vec:
+        return self._p
+
+
+def _item() -> Item:
+    return Item(id="x", kind=Kind.CHOICE, state="s", question="q", options=("a", "b"), target=(1.0, 0.0))
+
+
+@pytest.mark.parametrize("bad", [[np.nan, 1.0], [-0.2, 1.2], [0.7, 0.7], [1.0]])
+def test_blend_rejects_contract_breaking_components(bad: list[float]) -> None:
+    blend = LogLinearBlend([_Fixed("ok", [0.5, 0.5]), _Fixed("bad", bad)], [1.0, 1.0])
+    with pytest.raises(ValueError, match="component bad broke the probability contract"):
+        blend.predict(_item())
+
+
+def test_blend_rejects_non_finite_weights() -> None:
+    with pytest.raises(ValueError, match="finite"):
+        LogLinearBlend([_Fixed("a", [0.5, 0.5])], [float("nan")])

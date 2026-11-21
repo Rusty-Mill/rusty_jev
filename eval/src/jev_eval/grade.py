@@ -82,15 +82,15 @@ Most automatically generated items fail at least one rule. Is this item usable a
 PROMPTS = (prompt_a, prompt_b)
 
 
-def p_yes(top: Sequence[dict[str, Any]]) -> float:
-    """P(yes) over yes and no in a top-logprobs list; case and whitespace are ignored."""
+def p_yes(top: Sequence[tuple[str, float]]) -> float:
+    """P(yes) over yes and no in (token, logprob) pairs; case and whitespace are ignored."""
     yes = no = 1e-9
-    for entry in top:
-        token = str(entry.get("token", "")).strip().lower()
-        if token == "yes":
-            yes += math.exp(float(entry["logprob"]))
-        elif token == "no":
-            no += math.exp(float(entry["logprob"]))
+    for token, logprob in top:
+        word = token.strip().lower()
+        if word == "yes":
+            yes += math.exp(logprob)
+        elif word == "no":
+            no += math.exp(logprob)
     return yes / (yes + no)
 
 
